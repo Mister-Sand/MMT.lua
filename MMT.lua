@@ -5,7 +5,7 @@
 script_authors('Sand')
 script_name('MMT | Mining Tool')
 script_description('Mining assistant TG: @Mister_Sand')
-script_version("2.5")
+script_version("2.6")
 
 -- =====================================================================================================================
 --                                                          Import
@@ -115,6 +115,15 @@ local GPU_IMPROVE_PRICE_BY_LEVEL = {
     [8] = 700000,
     [9] = 500000,
 }
+
+-- Заточка до ASIC: видеокарта 10 ур. -> ASIC 1 -> ASIC 2 -> ASIC 3.
+-- Цена попытки берётся из окна подтверждения, это запасное значение
+local ASIC_MAX_LEVEL = 3
+local ASIC_IMPROVE_PRICE = 450000
+
+-- Строки статистики по переходам: 1..9 - обычные уровни,
+-- 10 = "10 -> ASIC 1", 11 = "ASIC 1 -> 2", 12 = "ASIC 2 -> 3"
+local IMPROVE_STATS_ROWS = 12
 
 function math.maxEx(a, b)
     return a > b and a or b
@@ -300,6 +309,8 @@ local defaultSettings = {
         mode = 1,
         -- Целевой уровень (не улучшать если уже >= этого уровня)
         maxLevel = 2,
+        -- До какого уровня ASIC точить в режиме ASIC (1..3)
+        asicTarget = 1,
         -- Проверять наличие смазки при старте заточки (через /stats)
         checkOilsOnStart = true,
         -- Сколько часов считать запомненный уровень видеокарты актуальным (0 = бессрочно)
@@ -662,6 +673,13 @@ local improve = {
     -- false  = улучшение производительности
     -- true   = увеличение объёма хранения криптовалюты
     useStorageUpgrade = false,
+    -- true = заточка обычных видеокарт 10 ур. и ASIC до ASIC выбранного уровня
+    useAsic = false,
+    asicFodderSlot = nil,      -- слот видеокарты, которую сервер заберёт на текущую попытку ASIC
+    asicPrice      = 0,        -- цена попытки ASIC из окна подтверждения
+    asicPacketSuccess = false, -- пакет инвентаря показал, что карта поднялась (успех без сообщения в чат)
+    resultDone     = false,    -- результат текущей попытки уже учтён
+    resumeAt       = 0,        -- когда после результата браться за следующую карту
 
     -- Логи и статистика заточки
     logs = {
@@ -803,19 +821,68 @@ end
 -- набором пакетов, а дальше шлёт точечные обновления слотов. У видеокарты там уже есть
 -- уровень: unic_id = уровень, text = "N lvl", plus_btc/plus_asc = доход в час.
 -- Значит уровень можно взять из пакета и не открывать диалог по каждой карте.
-local CEF_CARD_ITEMS = { [1810] = 1, [5995] = 2 }
+-- Тип 3 - ASIC: в него превращается обычная видеокарта 10 ур. после заточки
+local CEF_CARD_ITEMS = { [1810] = 1, [5995] = 2, [8109] = 3 }
+
+function Improve.IsAsicMode()
+    return improve.useAsic == true
+end
+
+-- Тип карт, с которым работает заточка: ASIC точится только из обычных (BTC) карт
+function Improve.SelectedCardType()
+    if Improve.IsAsicMode() then return 1 end
+    return tonumber(settings.improve.typeCards or 1) or 1
+end
+
+-- Сколько смазки уходит на одну попытку
+function Improve.OilsPerTry()
+    return Improve.IsAsicMode() and 1 or 2
+end
+
+function Improve.AsicTarget()
+    local _target = tonumber(settings.improve.asicTarget) or 1
+    return math.maxEx(1, math.minEx(ASIC_MAX_LEVEL, _target))
+end
+
+-- Ступень карты на пути к ASIC: 0 = обычная видеокарта 10 ур., 1..3 = уровень ASIC.
+-- nil - карта для заточки до ASIC не годится
+function Improve.AsicStage(v)
+    local _type = tonumber(v.cardType) or 0
+    if _type == 3 then return tonumber(v.level) or 0 end
+    if _type == 1 and (tonumber(v.level) or 0) >= 10 then return 0 end
+    return nil
+end
+
+function Improve.AsicStageName(stage)
+    stage = tonumber(stage) or 0
+    if stage <= 0 then return '10 ур.' end
+    return string.format('ASIC %d', stage)
+end
+
+function Improve.DefaultCardName(cardType)
+    if cardType == 2 then return 'Arizona Video Card' end
+    if cardType == 3 then return 'ASIC' end
+    return 'Видеокарта'
+end
 
 function Improve.UsePacketLevels()
     if type(settings) ~= 'table' or type(settings.improve) ~= 'table' then return false end
+    -- ASIC узнаются только по пакетам: в /stats их не отличить по имени
+    if Improve.IsAsicMode() then return true end
     return settings.improve.packetLevels ~= false
 end
 
 -- Уровень карты из данных слота: unic_id, потом подпись "N lvl", потом доход в час
-function Improve.LevelFromSlotData(itemData)
+function Improve.LevelFromSlotData(itemData, cardType)
     local _level = tonumber(itemData.unic_id)
 
     if not _level and type(itemData.text) == 'string' then
         _level = tonumber(itemData.text:match('^%s*(%d+)%s*lvl%s*$'))
+    end
+
+    if cardType == 3 then
+        if not _level or _level < 1 or _level > ASIC_MAX_LEVEL then return nil end
+        return _level
     end
 
     if not _level then
@@ -854,10 +921,11 @@ function Improve.ApplyPacketCardSlot(slot, itemId, itemData)
     local _cardType = CEF_CARD_ITEMS[itemId]
     if not _cardType then return false end
 
-    local _level = Improve.LevelFromSlotData(itemData)
+    local _level = Improve.LevelFromSlotData(itemData, _cardType)
     if not _level then return false end
 
     improve.cef.pktLevels[slot] = { level = _level, cardType = _cardType, at = os.time() }
+    Improve.NotePacketAsicResult(slot, _cardType, _level)
 
     for _, c in ipairs(improve.cef.cards or {}) do
         if (tonumber(c.slot) or 0) == slot and (tonumber(c.cardType) or 0) == _cardType then
@@ -877,7 +945,7 @@ function Improve.ApplyPacketCardSlot(slot, itemId, itemData)
     -- но кэш всё равно переписываем: у всех карт одно имя, и по нему не понять,
     -- что в слоте лежит уже другая карта. Иначе после перезапуска всплывёт старый уровень
     local _cached = cardLevels.slots[tostring(slot)]
-    local _name, _storage = (_cardType == 2) and 'Arizona Video Card' or 'Видеокарта', false
+    local _name, _storage = Improve.DefaultCardName(_cardType), false
     if type(_cached) == 'table' and (tonumber(_cached.cardType) or 0) == _cardType then
         _name, _storage = _cached.name or _name, _cached.storage == true
     end
@@ -891,6 +959,25 @@ function Improve.ApplyPacketCardSlot(slot, itemId, itemData)
     end
 
     return true
+end
+
+-- Пакет по слоту карты, которую сейчас точим до ASIC: если ступень выросла - это успех,
+-- даже если сообщение в чат не пришло или не распозналось. Здесь только флаг:
+-- обработчик пакетов не место для смены состояния, его разбирает Improve.Tick
+function Improve.NotePacketAsicResult(slot, cardType, level)
+    if not (improve.isOn and Improve.IsAsicMode()) or improve.resultDone then return end
+    local _waiting = improve.step == Improve.STEP.WAIT_RESULT
+        or (improve.step == Improve.STEP.CONFIRM and improve.waitStart)
+    if not _waiting then return end
+
+    local card = improve.videoCards[tonumber(improve.currentIndex or 0) or 0]
+    if not card or (tonumber(card.slot) or 0) ~= slot then return end
+
+    local _newStage = Improve.AsicStage({ cardType = cardType, level = level })
+    local _oldStage = Improve.AsicStage(card)
+    if _newStage and _oldStage and _newStage > _oldStage then
+        improve.asicPacketSuccess = true
+    end
 end
 
 -- В слоте теперь не видеокарта: запомненный уровень больше ни о чём не говорит,
@@ -1285,7 +1372,10 @@ function Improve.GetMobileStatusText()
 
     local idx = tonumber(improve.currentIndex or 0) or 0
     local card = improve.videoCards[idx]
-    if card then
+    if card and Improve.IsAsicMode() then
+        table.insert(lines, string.format('Текущая карта: #%d, слот %d, %s -> ASIC %d', idx, tonumber(card.slot or 0) or 0,
+            Improve.AsicStageName(Improve.AsicStage(card)), (Improve.AsicStage(card) or 0) + 1))
+    elseif card then
         table.insert(lines, string.format('Текущая карта: #%d, слот %d, уровень %d', idx, tonumber(card.slot or 0) or 0, tonumber(card.level or 0) or 0))
     end
 
@@ -1719,7 +1809,7 @@ end
 
 -- Сколько карт выбранного типа с известным/неизвестным уровнем
 function Improve.CountKnownLevels()
-    local selectedType = tonumber(settings.improve.typeCards or 1) or 1
+    local selectedType = Improve.SelectedCardType()
     local known, unknown = 0, 0
     for _, c in ipairs(improve.cef.cards or {}) do
         if tonumber(c.cardType or 0) == selectedType then
@@ -1769,7 +1859,7 @@ function Improve.AddCefCardSlot(slot, itemName, hasStorageUpgrade, cardType)
     local parsedType, parsedStorage = Improve.ParseCardMetaFromName(itemName)
     local ctype = tonumber(cardType or parsedType or 0) or 0
     local storage = (hasStorageUpgrade == true) or parsedStorage
-    if ctype ~= 1 and ctype ~= 2 then return end
+    if ctype ~= 1 and ctype ~= 2 and ctype ~= 3 then return end
 
     local nameNorm = Improve.GetCardNameNorm(itemName)
 
@@ -1852,7 +1942,127 @@ function Improve.MoveMaxLevelCardsToEnd(cards)
     return activeCards
 end
 
+-- Карты для заточки до ASIC: обычные 10 ур. и сами ASIC. Уровень должен быть известен:
+-- вслепую сюда может попасть карта, которую сервер не даст точить до ASIC
+function Improve.SyncAsicCards()
+    local cards = {}
+    for _, c in ipairs(improve.cef.cards or {}) do
+        local stage = Improve.AsicStage(c)
+        if stage ~= nil and c.levelKnown then
+            table.insert(cards, {
+                slot = c.slot,
+                name = c.name,
+                cardType = tonumber(c.cardType or 0) or 0,
+                level = tonumber(c.level or 0) or 0,
+                levelKnown = true,
+                storageUpgrade = c.storageUpgrade == true,
+            })
+        end
+    end
+    Improve.SortAsicCards(cards)
+    improve.videoCards = cards
+end
+
+-- Порядок очереди ASIC: готовые - в конец, при "Сначала слабые" - по ступени
+function Improve.SortAsicCards(cards)
+    local byStage = settings.improve.mode == 1 and settings.improve.menuAll
+    table.sort(cards, function(a, b)
+        local aDone, bDone = Improve.IsCardDone(a), Improve.IsCardDone(b)
+        if aDone ~= bDone then return bDone end
+        if byStage then
+            local aStage, bStage = Improve.AsicStage(a) or 0, Improve.AsicStage(b) or 0
+            if aStage ~= bStage then return aStage < bStage end
+        end
+        return (tonumber(a.slot) or 0) < (tonumber(b.slot) or 0)
+    end)
+end
+
+-- Сменить ступень карты после заточки до ASIC: в списке, в пакетных уровнях и в кэше
+function Improve.SetAsicStage(card, stage)
+    local cardType = stage > 0 and 3 or 1
+    local level = stage > 0 and stage or 10
+    local slot = tonumber(card.slot) or 0
+
+    card.cardType, card.level, card.levelKnown = cardType, level, true
+    if cardType == 3 then card.name = Improve.DefaultCardName(3) end
+    improve.cef.pktLevels[slot] = { level = level, cardType = cardType, at = os.time() }
+
+    for _, c in ipairs(improve.cef.cards or {}) do
+        if (tonumber(c.slot) or 0) == slot then
+            c.cardType, c.level, c.levelKnown, c.probeFailed = cardType, level, true, false
+            if cardType == 3 then c.name = Improve.DefaultCardName(3) end
+            Improve.CardCacheSet(slot, c.name, level, cardType, c.storageUpgrade)
+            return
+        end
+    end
+end
+
+-- Сервер берёт на расход первую по инвентарю обычную видеокарту 1 ур.,
+-- прокачанные карты между ними он пропускает
+function Improve.AsicFodderCard(targetSlot)
+    local best
+    for _, c in ipairs(improve.cef.cards or {}) do
+        local slot = tonumber(c.slot) or 0
+        if tonumber(c.cardType or 0) == 1 and slot ~= targetSlot
+            and c.levelKnown and (tonumber(c.level) or 0) == 1
+            and (not best or slot < (tonumber(best.slot) or 0)) then
+            best = c
+        end
+    end
+    return best
+end
+
+-- Почему нельзя точить карту targetSlot: nil - можно, вторым значением карта на расход.
+-- Сожжённую по ошибке карту не вернуть, поэтому всё неясное - стоп
+function Improve.AsicFodderProblem(targetSlot)
+    local fodder = Improve.AsicFodderCard(targetSlot)
+    if not fodder then
+        return 'нет видеокарты 1 ур. на расход'
+    end
+
+    -- карта с неизвестным уровнем выше по инвентарю может оказаться картой 1 ур.,
+    -- и тогда сервер заберёт её, а не ту, что мы ждём
+    local fodderSlot = tonumber(fodder.slot) or 0
+    for _, c in ipairs(improve.cef.cards or {}) do
+        local slot = tonumber(c.slot) or 0
+        if tonumber(c.cardType or 0) == 1 and slot ~= targetSlot and slot < fodderSlot and not c.levelKnown then
+            return string.format('у видеокарты в слоте %d неизвестен уровень - нажмите "Проверить уровни"', slot)
+        end
+    end
+
+    if fodder.storageUpgrade then
+        return string.format('у видеокарты 1 ур. в слоте %d улучшено хранилище, сервер забрал бы её вместе с улучшением', fodderSlot)
+    end
+    return nil, fodder
+end
+
+-- Сколько обычных видеокарт 1 ур. лежит на расход
+function Improve.CountAsicFodder()
+    local n = 0
+    for _, c in ipairs(improve.cef.cards or {}) do
+        if tonumber(c.cardType or 0) == 1 and c.levelKnown and (tonumber(c.level) or 0) == 1 then
+            n = n + 1
+        end
+    end
+    return n
+end
+
+-- Видеокарта на расход уходит при любом исходе, но сервер не присылает об этом пакет:
+-- в инвентаре она так и висит. Убираем её из списка сами, иначе её снова примут за свободную
+function Improve.ConsumeAsicFodder()
+    local slot = tonumber(improve.asicFodderSlot)
+    improve.asicFodderSlot = nil
+    if not slot then return end
+    Improve.ForgetPacketSlot(slot)
+    Improve.LogAdd('INFO', string.format('Видеокарта из слота %d ушла в расход (в инвентаре игры она может остаться до переоткрытия).', slot))
+end
+
 function Improve.SyncVideoCardsFromCef()
+    if Improve.IsAsicMode() then
+        Improve.SyncAsicCards()
+        return
+    end
+
     local cards = {}
     local selectedType = tonumber(settings.improve.typeCards or 1) or 1
 
@@ -1890,6 +2100,11 @@ function Improve.ParseCardLevelFromDialog(text)
 
     for line in dialogText:gmatch('[^\r\n]+') do
         if line:find('Улучшить производительность видео-карты', 1, true) then
+            -- "[до ASIC 1 уровня]" - обычная карта на 10 ур.; ASIC 2+ - это уже не обычная карта
+            local asicNext = Improve.ParseAsicNextLevel(line)
+            if asicNext then
+                return asicNext == 1 and 10 or nil
+            end
             local maxLvl = tonumber(line:match('до%s+(%d+)%s+уровн'))
             if maxLvl then
                 return math.maxEx(0, maxLvl - 1)
@@ -1898,6 +2113,11 @@ function Improve.ParseCardLevelFromDialog(text)
     end
 
     return nil
+end
+
+-- Уровень ASIC, до которого предлагают улучшить: "до ASIC 2 уровня" -> 2
+function Improve.ParseAsicNextLevel(text)
+    return tonumber(tostring(text or ''):match('до%s+ASIC[%s%-]*(%d+)'))
 end
 
 -- Проверка уровней видеокарт.
@@ -1911,7 +2131,7 @@ function Improve.RunNewStyleProbeLoop(allowWhenStopped, rescanAll)
     improve.cef.probeAbortReason = ''
     improve.cef.inventoryFresh = false
 
-    local selectedType = tonumber(settings.improve.typeCards or 1) or 1
+    local selectedType = Improve.SelectedCardType()
 
     -- Уровни приходят в пакете инвентаря. Если с запуска скрипта такого пакета
     -- ещё не было, просим инвентарь один раз - это дешевле, чем диалог по каждой карте
@@ -1920,7 +2140,8 @@ function Improve.RunNewStyleProbeLoop(allowWhenStopped, rescanAll)
         -- сбрасывается только кэш на диске
 
         if (improve.cef.pktInvAt or 0) == 0 then
-            local _hasUnknown = false
+            -- ASIC видны только в пакетах, без них список для ASIC будет пустым
+            local _hasUnknown = Improve.IsAsicMode()
             for _, c in ipairs(improve.cef.cards or {}) do
                 if tonumber(c.cardType or 0) == selectedType and (rescanAll or not c.levelKnown) then
                     _hasUnknown = true
@@ -2155,7 +2376,7 @@ function Improve.ManualCheckCardLevels(rescanAll)
 
     lua_thread.create(function()
         if rescanAll then
-            Improve.CardCacheClear(tonumber(settings.improve.typeCards or 1) or 1)
+            Improve.CardCacheClear(Improve.SelectedCardType())
         end
 
         Improve.RefreshOils(false)
@@ -2234,14 +2455,53 @@ function Improve.HandleNewStyleChooseDialog(dialogId, title, text)
     local perfIndex = nil
     local storageIndex = nil
     local currentIndex = -1
+    local perfLine = nil
 
     for line in dialogText:gmatch('[^\r\n]+') do
         currentIndex = currentIndex + 1
         if line:find('Улучшить производительность видео-карты', 1, true) then
             perfIndex = currentIndex
+            perfLine = line
         end
         if line:find('Увеличить объем хранения криптовалюты на видео-карте', 1, true) then
             storageIndex = currentIndex
+        end
+    end
+
+    -- Шаг до ASIC сжигает вторую видеокарту, поэтому сверяем окно с режимом:
+    -- запомненный уровень карты мог устареть
+    if not improve.useStorageUpgrade then
+        local card = improve.videoCards[tonumber(improve.currentIndex or 0) or 0]
+        local slot = card and tonumber(card.slot or 0) or 0
+        local asicNext = perfLine and Improve.ParseAsicNextLevel(perfLine)
+
+        if Improve.IsAsicMode() then
+            if not asicNext then
+                sampSendDialogResponse(dialogId, 0, 0, '')
+                Improve.Say('Карта не готова к ASIC: обновите инвентарь. Остановлено.')
+                Improve.LogAdd('WARN', string.format('ASIC: окно карты в слоте %d не предлагает улучшение до ASIC.', slot))
+                Improve.Stop(string.format('ASIC: карта в слоте %d не на 10 ур.', slot))
+                return true
+            end
+            local stage = asicNext - 1
+            if card and stage ~= Improve.AsicStage(card) then
+                Improve.LogAdd('WARN', string.format('ASIC: в слоте %d на самом деле %s, а не %s.',
+                    slot, Improve.AsicStageName(stage), Improve.AsicStageName(Improve.AsicStage(card))))
+                Improve.SetAsicStage(card, stage)
+                if Improve.IsCardDone(card) then
+                    Improve.SkipCardDialog(dialogId)
+                    return true
+                end
+            end
+        elseif asicNext then
+            -- обычный режим, а карта уже на 10 ур.: дальше только ASIC
+            Improve.LogAdd('WARN', string.format('Карта в слоте %d уже на 10 ур. - пропускаю.', slot))
+            if card then
+                card.level = 10
+                Improve.UpdateCefCardLevel(slot, 10, nil)
+            end
+            Improve.SkipCardDialog(dialogId)
+            return true
         end
     end
 
@@ -2255,21 +2515,53 @@ function Improve.HandleNewStyleChooseDialog(dialogId, title, text)
     sampSendDialogResponse(dialogId, 1, listToClick, '')
     return true
 end
-function Improve.HandleNewStyleConfirmDialog(dialogId, title)
+
+-- Закрыть окно карты, которую точить не нужно, и вернуться к выбору следующей
+function Improve.SkipCardDialog(dialogId)
+    sampSendDialogResponse(dialogId, 0, 0, '')
+    improve.cef.upgradeFast = false
+    improve.consumedThisTry = false
+    improve.waitStart = false
+    improve.lastUseAt = 0
+    improve.cef.listDirty = true
+    improve.step = Improve.STEP.SELECT_CARD
+end
+
+function Improve.HandleNewStyleConfirmDialog(dialogId, title, text)
     if not Improve.IsNewStyleMode() then return false end
     if not (improve.isOn and improve.step == Improve.STEP.CONFIRM) then return false end
     if not title:find('{BFBBBA}Улучшение видеокарты') then return false end
 
+    local plainText = Farmer.stripColors(tostring(text or ''))
     if not improve.useStorageUpgrade then
-        if not Improve.HasRequiredOils(2) then
-            Improve.Say('Недостаточно смазки (нужно 2). Отключаюсь.')
+        -- "...можно улучшить до ASIC-1 уровня" - следующий шаг этой карты ведёт в ASIC
+        local isAsicDialog = Improve.ParseAsicNextLevel(plainText) ~= nil
+        if Improve.IsAsicMode() ~= isAsicDialog then
+            -- окно не про тот шаг, который мы собирались делать: ничего не подтверждаем
+            sampSendDialogResponse(dialogId, 0, 0, '')
+            Improve.Say('Окно улучшения не совпало с режимом заточки. Остановлено.')
+            Improve.LogAdd('WARN', string.format('Окно подтверждения %s ASIC, а режим %s. Сессия остановлена.',
+                isAsicDialog and 'про' or 'не про', Improve.IsAsicMode() and 'ASIC' or 'обычный'))
+            Improve.Stop('Окно улучшения не совпало с режимом')
+            return true
+        end
+
+        if Improve.IsAsicMode() then
+            local price = plainText:match('Стоимость улучшения:[^%d\r\n]*([%d%.,]+)')
+            price = price and tonumber((price:gsub('%D', '')))
+            improve.asicPrice = (price and price > 0) and price or ASIC_IMPROVE_PRICE
+        end
+
+        local oilsPerTry = Improve.OilsPerTry()
+        if not Improve.HasRequiredOils(oilsPerTry) then
+            Improve.Say(string.format('Недостаточно смазки (нужно %d). Отключаюсь.', oilsPerTry))
             Improve.LogAdd('WARN', 'Новый стиль: недостаточно смазки. Сессия остановлена.')
             Improve.Stop('Недостаточно смазки в новом стиле')
             return true
         end
 
         if not improve.consumedThisTry then
-            Improve.ConsumeOils(2)
+            Improve.ConsumeOils(oilsPerTry)
             improve.consumedThisTry = true
         end
     end
@@ -2288,7 +2580,7 @@ end
 function Improve.TickNewStyle()
     if improve.step ~= Improve.STEP.SELECT_CARD then return end
 
-    if (not improve.useStorageUpgrade) and (not Improve.HasRequiredOils(2)) then
+    if (not improve.useStorageUpgrade) and (not Improve.HasRequiredOils(Improve.OilsPerTry())) then
         Improve.Say('Смазка закончилась. Отключаюсь.')
         Improve.LogAdd('WARN', 'Новый стиль: смазка закончилась. Сессия остановлена.')
         Improve.Stop('Закончилась смазка в процессе (новый стиль)')
@@ -2310,7 +2602,10 @@ function Improve.TickNewStyle()
         improve.cef.waitInventory = false
 
         Improve.SyncVideoCardsFromCef()
-        if #improve.videoCards == 0 then
+        -- в режиме ASIC карты 10 ур. попадают в список только с известным уровнем,
+        -- поэтому до проверки уровней смотрим на все найденные карты
+        local found = Improve.IsAsicMode() and #(improve.cef.cards or {}) or #improve.videoCards
+        if found == 0 then
             Improve.Say('Новый стиль: видеокарты в инвентаре не найдены.')
             Improve.Stop('Новый стиль: не найдены слоты видеокарт')
             return
@@ -2328,23 +2623,14 @@ function Improve.TickNewStyle()
         return
     end
 
-    local targetLevel = settings.improve.maxLevel or 2
     local candidate, idxCandidate
 
     if settings.improve.menuAll then
         for idx, v in ipairs(improve.videoCards) do
-            if improve.useStorageUpgrade then
-                if not v.storageUpgrade then
-                    candidate = v
-                    idxCandidate = idx
-                    break
-                end
-            else
-                if (v.level or 0) < targetLevel then
-                    candidate = v
-                    idxCandidate = idx
-                    break
-                end
+            if not Improve.IsCardDone(v) then
+                candidate = v
+                idxCandidate = idx
+                break
             end
         end
     else
@@ -2363,7 +2649,7 @@ function Improve.TickNewStyle()
             return
         end
         local v = improve.videoCards[improve.select]
-        if v and ((improve.useStorageUpgrade and not v.storageUpgrade) or ((not improve.useStorageUpgrade) and ((v.level or 0) < targetLevel))) then
+        if v and not Improve.IsCardDone(v) then
             candidate = v
             idxCandidate = improve.select
         end
@@ -2372,6 +2658,11 @@ function Improve.TickNewStyle()
     if not candidate then
         if improve.useStorageUpgrade then
             Improve.Stop('Новый стиль: все видеокарты уже улучшены по хранилищу')
+        elseif Improve.IsAsicMode() and #improve.videoCards == 0 then
+            Improve.Say('Нет видеокарт 10 ур. и ASIC для заточки.')
+            Improve.Stop('ASIC: нет видеокарт 10 ур. и ASIC')
+        elseif Improve.IsAsicMode() then
+            Improve.Stop(string.format('ASIC: все карты уже на ASIC %d', Improve.AsicTarget()))
         else
             Improve.Stop('Новый стиль: все видеокарты достигли целевого уровня')
         end
@@ -2385,8 +2676,23 @@ function Improve.TickNewStyle()
         return
     end
 
+    -- перед каждой попыткой ASIC: какую карту 1 ур. заберёт сервер
+    improve.asicFodderSlot = nil
+    if Improve.IsAsicMode() then
+        local problem, fodder = Improve.AsicFodderProblem(slot)
+        if problem then
+            Improve.Say('ASIC: ' .. problem .. '. Остановлено.')
+            Improve.LogAdd('WARN', 'ASIC: ' .. problem .. '. Сессия остановлена.')
+            Improve.Stop('ASIC: ' .. problem)
+            return
+        end
+        improve.asicFodderSlot = tonumber(fodder.slot)
+    end
+
     improve.currentIndex = idxCandidate
     improve.consumedThisTry = false
+    improve.resultDone = false
+    improve.asicPacketSuccess = false
 
     -- после заточки инвентарь остаётся открытым: кликаем по карте сразу, без /invent.
     -- Если окно не открылось, автоповтор в TickWaitWatchdogs переоткроет инвентарь
@@ -2524,8 +2830,8 @@ function main()
             if improve.isOn and improve.waitOils and not improve.oils.busy then
                 improve.waitOils = false
                 local count, name = Improve.GetOilCountByType()
-                if settings.improve.checkOilsOnStart and (not improve.useStorageUpgrade) and count < 2 then
-                    Improve.Say(("Смазки нет (%s). Нужно минимум 2 - остановлено."):format(name))
+                if settings.improve.checkOilsOnStart and (not improve.useStorageUpgrade) and count < Improve.OilsPerTry() then
+                    Improve.Say(("Смазки нет (%s). Нужно минимум %d - остановлено."):format(name, Improve.OilsPerTry()))
                     Improve.LogAdd("WARN", string.format(
                         "Проверка смазки перед стартом: смазки нет (%s). Сессия не запущена.",
                         name
@@ -2683,6 +2989,10 @@ function Improve.HandleWaitStartServerMessage(text)
     if improve.useStorageUpgrade then
         startPattern = 'Вы начали процесс улучшения увеличения объема хранение видеокарты'
         logMessage = 'Сервер подтвердил начало процесса улучшения хранилища видеокарты.'
+    elseif Improve.IsAsicMode() then
+        -- точный текст для ASIC неизвестен: берём общее начало фразы
+        startPattern = 'Вы начали процесс улучшения'
+        logMessage = 'Сервер подтвердил начало улучшения до ASIC.'
     else
         startPattern = 'Вы начали процесс улучшения производительности видеокарты'
         logMessage = 'Сервер подтвердил начало процесса улучшения уровня видеокарты.'
@@ -2749,7 +3059,12 @@ function Improve.HandleStorageUpgradeServerMessage(text)
 end
 
 function Improve.HandleResultServerMessage(text)
-    if not (improve.isOn and improve.step == Improve.STEP.WAIT_RESULT) then
+    if not improve.isOn or improve.resultDone then return end
+
+    -- для ASIC сообщение о начале может не прийти: результат принимаем и пока ждём старта
+    local waiting = improve.step == Improve.STEP.WAIT_RESULT
+        or (Improve.IsAsicMode() and improve.step == Improve.STEP.CONFIRM and improve.waitStart)
+    if not waiting then
         return
     end
 
@@ -2759,22 +3074,45 @@ function Improve.HandleResultServerMessage(text)
     if improve.useStorageUpgrade then
         isFail = text:find('^%[Информация%] {ffffff}При улучшении выбранной видеокарты вы допустили техническую ошибку, попробуйте еще раз%.$')
         isSuccess = text:find('^%[Информация%] {ffffff}Вы успешно увеличили объем хранения криптовалюты')
+    elseif Improve.IsAsicMode() then
+        isFail = text:find('При улучшении выбранной видеокарты вы допустили техническую ошибку', 1, true)
+        isSuccess = text:find('Вы успешно улучшили', 1, true)
     else
         isFail = text:find('^%[Информация%] {ffffff}При улучшении выбранной видеокарты вы допустили техническую ошибку, попробуйте еще раз%.$')
         isSuccess = text:find('^%[Информация%] {ffffff}Вы успешно улучшили выбранную')
     end
 
     if isFail or isSuccess then
-        Improve.OnResult(isSuccess ~= nil and isSuccess ~= false, text)
-
-        lua_thread.create(function ()
-            wait(settings.deley.improve_waitResult or 600)
-            improve.waitResultAt = 0
-            improve.lastUseAt = 0
-            improve.step = Improve.STEP.SELECT_CARD
-            improve.consumedThisTry = false
-        end)
+        Improve.FinishAttempt(isSuccess ~= nil and isSuccess ~= false, text)
     end
+end
+
+-- Учесть результат попытки и через паузу взяться за следующую карту.
+-- Пауза отсчитывается в Improve.Tick: отсюда (обработчики событий) потоки не создаём
+function Improve.FinishAttempt(success, text)
+    if improve.resultDone then return end
+    improve.resultDone = true
+
+    if improve.step ~= Improve.STEP.WAIT_RESULT then
+        -- старт не поймали, а результат уже пришёл: попытку всё равно засчитываем
+        improve.waitStart = false
+        improve.waitStartAt = 0
+        improve.step = Improve.STEP.WAIT_RESULT
+        Improve.AttemptStart()
+    end
+
+    Improve.OnResult(success, text)
+    improve.resumeAt = os.clock() + (tonumber(settings.deley.improve_waitResult) or 600) / 1000
+end
+
+-- Пауза после результата прошла: следующая карта
+function Improve.TickResume()
+    if (improve.resumeAt or 0) <= 0 or os.clock() < improve.resumeAt then return end
+    improve.resumeAt = 0
+    improve.waitResultAt = 0
+    improve.lastUseAt = 0
+    improve.step = Improve.STEP.SELECT_CARD
+    improve.consumedThisTry = false
 end
 
 function Improve.HandleProbeServerMessage(text)
@@ -3284,7 +3622,7 @@ function sampev.onShowDialog(dialogId, style, title, button1, button2, text)
         return DialogReturnVisibility()
     end
 
-    if Improve.HandleNewStyleConfirmDialog(dialogId, title) then
+    if Improve.HandleNewStyleConfirmDialog(dialogId, title, text) then
         return DialogReturnVisibility()
     end
 
@@ -4239,7 +4577,7 @@ end
 -- внутренняя функция добавления записи в лог
 function Improve.GetLevelStatsTemplate()
     local t = {}
-    for lvl = 1, 9 do
+    for lvl = 1, IMPROVE_STATS_ROWS do
         t[lvl] = {
             attempts = 0,
             success = 0,
@@ -4255,7 +4593,7 @@ function Improve.EnsureLevelStats(statsObj)
     if type(statsObj.byLevel) ~= 'table' then
         statsObj.byLevel = Improve.GetLevelStatsTemplate()
     end
-    for lvl = 1, 9 do
+    for lvl = 1, IMPROVE_STATS_ROWS do
         local row = statsObj.byLevel[lvl]
         if type(row) ~= 'table' then
             statsObj.byLevel[lvl] = { attempts = 0, success = 0, fail = 0, spent = 0 }
@@ -4325,14 +4663,19 @@ function Improve.SessionStart()
     improve.stats = s
 
     local modeName  = (settings.improve.mode == 1) and "Последовательное" or "Поочередное"
-    local cardsName = (settings.improve.typeCards == 2) and "Arizona" or "Обычные"
-    local maxLevel  = settings.improve.maxLevel or 2
+    local cardsName = (Improve.SelectedCardType() == 2) and "Arizona" or "Обычные"
+    local target    = tostring(settings.improve.maxLevel or 2)
+    if improve.useStorageUpgrade then
+        target = "хранилище"
+    elseif Improve.IsAsicMode() then
+        target = string.format("ASIC %d", Improve.AsicTarget())
+    end
     local checkOils = settings.improve.checkOilsOnStart and "Да" or "Нет"
     local invMode   = Improve.GetInventoryModeName()
 
     Improve.LogAdd("INFO", string.format(
-        "Старт сессии #%d. Карты: %s, режим: %s, инвентарь: %s, целевой уровень: %d, проверять смазку: %s.",
-        s.sessionId, cardsName, modeName, invMode, maxLevel, checkOils
+        "Старт сессии #%d. Карты: %s, режим: %s, инвентарь: %s, цель: %s, проверять смазку: %s.",
+        s.sessionId, cardsName, modeName, invMode, target, checkOils
     ))
 end
 
@@ -4384,7 +4727,7 @@ function Improve.SessionStop(reason)
         day.spent     = (day.spent     or 0) + (s.spent or 0)
         day.time      = (day.time      or 0) + duration
         Improve.EnsureLevelStats(s)
-        for lvl = 1, 9 do
+        for lvl = 1, IMPROVE_STATS_ROWS do
             local src = s.byLevel[lvl] or {}
             local dst = day.byLevel[lvl] or { attempts = 0, success = 0, fail = 0, spent = 0 }
             dst.attempts = (dst.attempts or 0) + (src.attempts or 0)
@@ -4415,7 +4758,7 @@ function Improve.SessionStop(reason)
         total.oilsUsed  = (total.oilsUsed  or 0) + (s.oilsUsed or 0)
         total.spent     = (total.spent     or 0) + (s.spent or 0)
         total.time      = (total.time      or 0) + duration
-        for lvl = 1, 9 do
+        for lvl = 1, IMPROVE_STATS_ROWS do
             local src = s.byLevel[lvl] or {}
             local dst = total.byLevel[lvl] or { attempts = 0, success = 0, fail = 0, spent = 0 }
             dst.attempts = (dst.attempts or 0) + (src.attempts or 0)
@@ -4460,6 +4803,10 @@ function Improve.Stop(reason)
     improve.lastUseAt     = 0
     improve.consumedThisTry = false
     improve.currentIndex  = 0
+    improve.asicFodderSlot = nil
+    improve.asicPacketSuccess = false
+    improve.resultDone    = false
+    improve.resumeAt      = 0
     improve.cef.stubNotified = false
     improve.cef.needInventoryRefresh = true
     improve.cef.waitInventory = false
@@ -4489,6 +4836,28 @@ function Improve.AttemptStart()
     local toLevel        = fromLevel + 1
     local price          = 0
 
+    if Improve.IsAsicMode() then
+        -- строка статистики: 10 = "10 -> ASIC 1", 11 = "ASIC 1 -> 2", 12 = "ASIC 2 -> 3"
+        local stage = card and Improve.AsicStage(card) or 0
+        local row = 10 + stage
+        price = (tonumber(improve.asicPrice) or 0) > 0 and improve.asicPrice or ASIC_IMPROVE_PRICE
+        s.lastAttempt = { isStorage = false, isAsic = true, fromLevel = row, toLevel = row + 1, spent = price }
+
+        Improve.EnsureLevelStats(s)
+        s.spent = (s.spent or 0) + price
+        local stat = s.byLevel[row] or { attempts = 0, success = 0, fail = 0, spent = 0 }
+        stat.attempts = (stat.attempts or 0) + 1
+        stat.spent = (stat.spent or 0) + price
+        s.byLevel[row] = stat
+
+        Improve.LogAdd("INFO", string.format(
+            "Попытка #%d: карта #%d (слот %d), %s -> ASIC %d, на расход видеокарта из слота %s, стоимость: $%d.",
+            s.attempts, idx, card and card.slot or 0, Improve.AsicStageName(stage), stage + 1,
+            tostring(improve.asicFodderSlot or '?'), price
+        ))
+        return
+    end
+
     s.lastAttempt = {
         isStorage = improve.useStorageUpgrade == true,
         fromLevel = fromLevel,
@@ -4515,7 +4884,7 @@ end
 -- ===== БАЗОВАЯ ЛОГИКА =====
 
 function Improve.GetOilCountByType()
-    local isAZ = (settings.improve.typeCards == 2)
+    local isAZ = (Improve.SelectedCardType() == 2)
     local count = isAZ and (improve.oils.arizona or 0) or (improve.oils.classic or 0)
     local name  = isAZ and "Смазка для разгона Arizona Video Card" or "Смазка для разгона видеокарты"
     return count, name
@@ -4533,16 +4902,14 @@ function Improve.HasRequiredOils(n)
         return true
     end
 
-    local count = (settings.improve.typeCards == 2)
-        and (improve.oils.arizona or 0)
-        or  (improve.oils.classic or 0)
+    local count = Improve.GetOilCountByType()
 
     return count >= (n or 2)
 end
 
 function Improve.ConsumeOils(n)
     n = n or 2
-    if settings.improve.typeCards == 2 then
+    if Improve.SelectedCardType() == 2 then
         improve.oils.arizona = math.maxEx(0, (improve.oils.arizona or 0) - n)
     else
         improve.oils.classic = math.maxEx(0, (improve.oils.classic or 0) - n)
@@ -4576,9 +4943,15 @@ function Improve.ParseInventoryDialogPage(text)
             end
 
             if slotNum and count > 0 then
-                local cardType, cardStorage = Improve.ParseCardMetaFromName(name)
-                if cardType ~= nil then
-                    Improve.AddCefCardSlot(slotNum, name, cardStorage, cardType)
+                -- ASIC по имени не опознать: что в слоте ASIC, знает только пакет инвентаря
+                local pkt = improve.cef.pktLevels[slotNum]
+                if type(pkt) == 'table' and tonumber(pkt.cardType) == 3 then
+                    Improve.AddCefCardSlot(slotNum, name, false, 3)
+                else
+                    local cardType, cardStorage = Improve.ParseCardMetaFromName(name)
+                    if cardType ~= nil then
+                        Improve.AddCefCardSlot(slotNum, name, cardStorage, cardType)
+                    end
                 end
             end
         end
@@ -4632,6 +5005,11 @@ function Improve.OnResult(success, serverMsg)
 
     local card = improve.videoCards[improve.currentIndex]
     if not card then return end
+
+    if Improve.IsAsicMode() then
+        Improve.OnAsicResult(card, success)
+        return
+    end
 
     local _resFrom = tonumber(card.level) or 0
     improve.lastResult = {
@@ -4735,9 +5113,78 @@ function Improve.OnResult(success, serverMsg)
     end
 end
 
+-- Результат попытки до ASIC: деньги, смазка и вторая видеокарта уходят при любом исходе
+function Improve.OnAsicResult(card, success)
+    local fromStage = Improve.AsicStage(card) or 0
+    local toStage = fromStage
+    if success then
+        toStage = math.minEx(ASIC_MAX_LEVEL, fromStage + 1)
+        Improve.SetAsicStage(card, toStage)
+    end
+    Improve.ConsumeAsicFodder()
+
+    improve.lastResult = {
+        ok = success == true, slot = card.slot, from = fromStage, to = toStage,
+        asic = true, at = os.time(),
+    }
+
+    local s = improve.stats
+    if s and s.active then
+        if success then
+            s.success = (s.success or 0) + 1
+        else
+            s.fail = (s.fail or 0) + 1
+        end
+
+        local row = s.lastAttempt and tonumber(s.lastAttempt.fromLevel or 0) or 0
+        if row >= 10 and row <= IMPROVE_STATS_ROWS then
+            Improve.EnsureLevelStats(s)
+            local stat = s.byLevel[row] or { attempts = 0, success = 0, fail = 0, spent = 0 }
+            if success then
+                stat.success = (stat.success or 0) + 1
+            else
+                stat.fail = (stat.fail or 0) + 1
+            end
+            s.byLevel[row] = stat
+        end
+        s.lastAttempt = nil
+    end
+
+    local attemptNo = s and s.attempts or 0
+    if success then
+        Improve.LogAdd("SUCCESS", string.format("Попытка #%d: УСПЕХ. Слот %d: %s -> %s.",
+            attemptNo, card.slot or 0, Improve.AsicStageName(fromStage), Improve.AsicStageName(toStage)))
+    else
+        Improve.LogAdd("WARN", string.format("Попытка #%d: ОШИБКА. Слот %d остался на %s.",
+            attemptNo, card.slot or 0, Improve.AsicStageName(fromStage)))
+    end
+
+    Improve.SortAsicCards(improve.videoCards)
+    -- индекс карты в отсортированном списке мог смениться
+    for idx, v in ipairs(improve.videoCards) do
+        if v == card then improve.currentIndex = idx break end
+    end
+end
+
+-- Пакет инвентаря показал успех раньше чата (или чата не было вовсе)
+function Improve.TickAsicPacketResult()
+    if not improve.asicPacketSuccess then return end
+    improve.asicPacketSuccess = false
+    if improve.resultDone then return end
+    Improve.LogAdd("INFO", "ASIC: карта поднялась по данным инвентаря.")
+    Improve.FinishAttempt(true, nil)
+end
+
 function Improve.MarkAttemptTimedOut()
     local _card = improve.videoCards[tonumber(improve.currentIndex or 0) or 0]
     improve.lastResult = { timeout = true, slot = _card and _card.slot or 0, at = os.time() }
+
+    -- неизвестно, ушла ли видеокарта на расход: перед следующей попыткой ASIC
+    -- перечитываем инвентарь через /stats, он показывает правду
+    if Improve.IsAsicMode() then
+        improve.asicFodderSlot = nil
+        improve.cef.needInventoryRefresh = true
+    end
 
     local s = improve.stats
     if not (s and s.active) then return end
@@ -4745,7 +5192,7 @@ function Improve.MarkAttemptTimedOut()
     s.fail = (s.fail or 0) + 1
 
     local fromLevel = s.lastAttempt and tonumber(s.lastAttempt.fromLevel or 0) or 0
-    if fromLevel >= 1 and fromLevel <= 9 then
+    if fromLevel >= 1 and fromLevel <= IMPROVE_STATS_ROWS then
         Improve.EnsureLevelStats(s)
         local row = s.byLevel[fromLevel] or { attempts = 0, success = 0, fail = 0, spent = 0 }
         row.fail = (row.fail or 0) + 1
@@ -4791,7 +5238,19 @@ function Improve.TickWaitWatchdogs()
             local waitStartTimeout = tonumber(settings.deley.improve_waitStartTimeout or 8) or 8
             if waitStartTimeout < 1 then waitStartTimeout = 1 end
             local startedAt = tonumber(improve.waitStartAt or 0) or 0
-            if startedAt > 0 and (now - startedAt) >= waitStartTimeout then
+            if startedAt > 0 and (now - startedAt) >= waitStartTimeout and Improve.IsAsicMode() then
+                -- подтверждение ушло, а про начало сервер мог и не написать. Повторный клик
+                -- по карте посреди процесса потерял бы его результат, поэтому ждём результат
+                Improve.LogAdd("WARN", string.format(
+                    "Сервер не написал о начале улучшения до ASIC за %d сек - считаю, что процесс идёт, жду результат.",
+                    waitStartTimeout
+                ))
+                improve.waitStart = false
+                improve.waitStartAt = 0
+                improve.waitResultAt = now
+                improve.step = Improve.STEP.WAIT_RESULT
+                Improve.AttemptStart()
+            elseif startedAt > 0 and (now - startedAt) >= waitStartTimeout then
                 Improve.LogAdd("WARN", string.format(
                     "Таймаут ожидания старта улучшения (%d сек). Возвращаюсь к выбору карты.",
                     waitStartTimeout
@@ -4802,7 +5261,7 @@ function Improve.TickWaitWatchdogs()
                 improve.consumedThisTry = false
             end
         end
-    elseif improve.step == Improve.STEP.WAIT_RESULT then
+    elseif improve.step == Improve.STEP.WAIT_RESULT and not improve.resultDone then
         local waitResultTimeout = tonumber(settings.deley.improve_waitResultTimeout or 20) or 20
         if waitResultTimeout < 1 then waitResultTimeout = 1 end
         local startedAt = tonumber(improve.waitResultAt or 0) or 0
@@ -4823,6 +5282,8 @@ end
 function Improve.Tick()
     if not improve.isOn then return end
 
+    Improve.TickAsicPacketResult()
+    Improve.TickResume()
     Improve.TickWaitWatchdogs()
     if improve.waitOils then return end -- Ждем смазки
 
@@ -10423,6 +10884,10 @@ end
 -- Карте больше не нужна заточка в текущем режиме
 function Improve.IsCardDone(v)
     if improve.useStorageUpgrade then return v.storageUpgrade == true end
+    if Improve.IsAsicMode() then
+        local stage = Improve.AsicStage(v)
+        return stage == nil or stage >= Improve.AsicTarget()
+    end
     return (tonumber(v.level) or 0) >= (tonumber(settings.improve.maxLevel) or 2)
 end
 
@@ -10462,21 +10927,38 @@ function Improve.GetStartBlocker()
                 return 'Выберите карту в списке ниже или переключите "Какие карты" на "Все по очереди"'
             end
             if Improve.IsCardDone(v) then
-                return improve.useStorageUpgrade and 'У выбранной карты хранилище уже улучшено'
-                    or string.format('Выбранная карта уже на %d ур. - поднимите цель или выберите другую', v.level or 0)
+                if improve.useStorageUpgrade then return 'У выбранной карты хранилище уже улучшено' end
+                if Improve.IsAsicMode() then
+                    return string.format('Выбранная карта уже на %s - поднимите цель или выберите другую',
+                        Improve.AsicStageName(Improve.AsicStage(v)))
+                end
+                return string.format('Выбранная карта уже на %d ур. - поднимите цель или выберите другую', v.level or 0)
             end
         else
             local _, todo = Improve.PlanCards()
             if todo == 0 then
-                return improve.useStorageUpgrade and 'Хранилище уже улучшено у всех карт'
-                    or string.format('Все карты уже на %d ур. или выше - поднимите цель', settings.improve.maxLevel or 2)
+                if improve.useStorageUpgrade then return 'Хранилище уже улучшено у всех карт' end
+                if Improve.IsAsicMode() then
+                    return string.format('Все карты уже на ASIC %d или выше - поднимите цель', Improve.AsicTarget())
+                end
+                return string.format('Все карты уже на %d ур. или выше - поднимите цель', settings.improve.maxLevel or 2)
+            end
+        end
+
+        -- карта на расход проверяется ещё раз перед каждой попыткой; здесь - чтобы сразу объяснить
+        local first = Improve.PlanCards()
+        if Improve.IsAsicMode() and first then
+            local problem = Improve.AsicFodderProblem(tonumber(first.slot) or 0)
+            if problem then
+                return 'Нельзя точить до ASIC: ' .. problem
             end
         end
     end
 
     if settings.improve.checkOilsOnStart and not improve.useStorageUpgrade and improve.oils.lastAt ~= '-' then
         local count = Improve.GetOilCountByType()
-        if count < 2 then return 'Нет смазки: на одну попытку нужно 2 шт.' end
+        local need = Improve.OilsPerTry()
+        if count < need then return string.format('Нет смазки: на одну попытку нужно %d шт.', need) end
     end
     return nil
 end
@@ -10511,9 +10993,15 @@ function Improve.GetStatusLine()
 
     local card = Improve.CurrentCard()
     if card and improve.step ~= Improve.STEP.SELECT_CARD then
-        local what = improve.useStorageUpgrade
-            and string.format('слот %d, хранилище', card.slot or 0)
-            or string.format('слот %d, %d -> %d ур.', card.slot or 0, card.level or 0, (card.level or 0) + 1)
+        local what
+        if improve.useStorageUpgrade then
+            what = string.format('слот %d, хранилище', card.slot or 0)
+        elseif Improve.IsAsicMode() then
+            local stage = Improve.AsicStage(card) or 0
+            what = string.format('слот %d, %s -> ASIC %d', card.slot or 0, Improve.AsicStageName(stage), stage + 1)
+        else
+            what = string.format('слот %d, %d -> %d ур.', card.slot or 0, card.level or 0, (card.level or 0) + 1)
+        end
         if improve.step == Improve.STEP.WAIT_RESULT then
             local sec = math.floor(os.clock() - (tonumber(improve.waitResultAt) or os.clock()))
             return string.format('Карта точится (%s), жду результат: %d с', what, math.maxEx(0, sec)), fa.PLAY, 'okColor'
@@ -10597,10 +11085,14 @@ function Draw.ImproveHeader()
     local first, todo = Improve.PlanCards()
     local cardsTotal = #(improve.videoCards or {})
     local oil = Improve.GetOilCountByType()
+    local perTry = Improve.OilsPerTry()
 
     imgui.Columns(3, 'improve_head', false)
-        imgui.TextDisabled(u8'Видеокарты')
-        if cardsTotal > 0 then
+        imgui.TextDisabled(u8(Improve.IsAsicMode() and 'Карты 10 ур. и ASIC' or 'Видеокарты'))
+        if cardsTotal > 0 and Improve.IsAsicMode() then
+            imgui.Text(u8(string.format('%d шт., точить: %d', cardsTotal, todo)))
+            imgui.TextDisabled(u8(string.format('на расход 1 ур.: %d шт.', Improve.CountAsicFodder())))
+        elseif cardsTotal > 0 then
             imgui.Text(u8(string.format('%d шт., точить: %d', cardsTotal, todo)))
         else
             imgui.Text(u8'не найдены')
@@ -10612,18 +11104,44 @@ function Draw.ImproveHeader()
         elseif improve.oils.lastAt == '-' then
             imgui.Text(u8'ещё не проверена')
         else
-            local col2 = oil >= 2 and UI.Vec4('textColor') or UI.Vec4('badColor')
-            imgui.TextColored(col2, u8(string.format('%s шт. (на %d попыток)', Util.GetCommaValue(oil), math.floor(oil / 2))))
+            local col2 = oil >= perTry and UI.Vec4('textColor') or UI.Vec4('badColor')
+            imgui.TextColored(col2, u8(string.format('%s шт. (на %d попыток)', Util.GetCommaValue(oil), math.floor(oil / perTry))))
         end
     imgui.NextColumn()
         imgui.TextDisabled(u8'Цена попытки')
-        local price = (first and not improve.useStorageUpgrade) and Improve.GetPriceByFromLevel(first.level) or 0
-        if price > 0 then
-            imgui.Text(u8(string.format('$%s (с %d ур.)', Util.GetCommaValue(price), first.level or 0)))
+        if Improve.IsAsicMode() and first then
+            local asicPrice = (tonumber(improve.asicPrice) or 0) > 0 and improve.asicPrice or ASIC_IMPROVE_PRICE
+            imgui.Text(u8(string.format('$%s (до ASIC %d)', Util.GetCommaValue(asicPrice), (Improve.AsicStage(first) or 0) + 1)))
         else
-            imgui.Text(u8'-')
+            local price = (first and not improve.useStorageUpgrade and not Improve.IsAsicMode()) and Improve.GetPriceByFromLevel(first.level) or 0
+            if price > 0 then
+                imgui.Text(u8(string.format('$%s (с %d ур.)', Util.GetCommaValue(price), first.level or 0)))
+            else
+                imgui.Text(u8'-')
+            end
         end
     imgui.Columns(1)
+end
+
+-- Цель заточки до ASIC: ASIC 1, 2 или 3
+function Draw.ImproveAsicTarget(id, labelW, locked)
+    Draw.ImproveRowLabel('Точить до:', labelW)
+    local target = Draw.ImproveSegment(id, { 'ASIC 1', 'ASIC 2', 'ASIC 3' }, Improve.AsicTarget(), locked)
+    if target then
+        settings.improve.asicTarget = target
+        Storage.SaveSettings()
+        Improve.SyncVideoCardsFromCef()
+    end
+end
+
+-- Режим заточки: производительность, хранилище или ASIC.
+-- Список карт в каждом режиме свой, поэтому выбор карты сбрасывается
+function Improve.SetUpgradeMode(mode)
+    improve.useStorageUpgrade = (mode == 2)
+    improve.useAsic = (mode == 3)
+    improve.select = 0
+    improve.selectSlot = nil
+    Improve.SyncVideoCardsFromCef()
 end
 
 -- Что и как точить: меняется только пока заточка остановлена
@@ -10632,10 +11150,10 @@ function Draw.ImproveQuickSettings()
     local labelW = UI.Scale(120)
 
     Draw.ImproveRowLabel('Что улучшать:', labelW)
-    local mode = Draw.ImproveSegment('imp_mode', { 'Производительность', 'Хранилище крипты' }, improve.useStorageUpgrade and 2 or 1, locked)
+    local current = Improve.IsAsicMode() and 3 or (improve.useStorageUpgrade and 2 or 1)
+    local mode = Draw.ImproveSegment('imp_mode', { 'Производительность', 'Хранилище крипты', 'До ASIC' }, current, locked)
     if mode then
-        improve.useStorageUpgrade = (mode == 2)
-        Improve.SyncVideoCardsFromCef()
+        Improve.SetUpgradeMode(mode)
     end
 
     Draw.ImproveRowLabel('Какие карты:', labelW)
@@ -10649,7 +11167,9 @@ function Draw.ImproveQuickSettings()
         Storage.SaveSettings()
     end
 
-    if not improve.useStorageUpgrade then
+    if Improve.IsAsicMode() then
+        Draw.ImproveAsicTarget('imp_quick_asic', labelW, locked)
+    elseif not improve.useStorageUpgrade then
         Draw.ImproveRowLabel('Точить до:', labelW)
         imgui.PushItemWidth(-1)
         local _maxLevel = imgui.new.int(settings.improve.maxLevel or 2)
@@ -10690,7 +11210,9 @@ function Draw.ImproveStartButton()
     if blocker then
         imgui.TextColored(UI.Vec4('warnColor'), fa.TRIANGLE_EXCLAMATION)
         imgui.SameLine()
+        imgui.PushTextWrapPos(0)
         imgui.TextColored(UI.Vec4('warnColor'), u8(blocker))
+        imgui.PopTextWrapPos()
         return
     end
 
@@ -10701,13 +11223,20 @@ function Draw.ImproveStartButton()
         plan = 'Скрипт обновит инвентарь через /stats, найдёт карты и начнёт заточку.'
     elseif improve.useStorageUpgrade then
         plan = string.format('Улучшит хранилище у %d карт, начиная со слота %d.', todo, first and first.slot or 0)
+    elseif Improve.IsAsicMode() then
+        local who = settings.improve.menuAll and string.format('%d карт', todo)
+            or string.format('карту в слоте %d', first and first.slot or 0)
+        plan = string.format('Будет точить %s до ASIC %d. Каждая попытка, даже неудачная, забирает деньги, 1 смазку и первую видеокарту 1 ур. в инвентаре.',
+            who, Improve.AsicTarget())
     elseif not settings.improve.menuAll then
         plan = string.format('Будет точить карту в слоте %d до %d ур.', first and first.slot or 0, settings.improve.maxLevel or 2)
     else
         plan = string.format('Будет точить %d карт до %d ур., %s.', todo, settings.improve.maxLevel or 2,
             settings.improve.mode == 1 and 'сначала самые слабые' or 'по порядку в списке')
     end
+    imgui.PushTextWrapPos(0)
     imgui.TextDisabled(u8(plan .. ' Стойте у стола для улучшения видеокарт.'))
+    imgui.PopTextWrapPos()
 end
 
 -- Итоги текущей или последней сессии и последний результат
@@ -10739,6 +11268,11 @@ function Draw.ImproveSession()
         elseif r.storage then
             line = string.format('{%s}%s  слот %d: %s', r.ok and COLORS.GREEN or COLORS.RED, when, r.slot or 0,
                 r.ok and 'хранилище улучшено' or 'хранилище не улучшилось')
+        elseif r.asic and r.ok then
+            line = string.format('{%s}%s  слот %d: %s -> %s, успех', COLORS.GREEN, when, r.slot or 0,
+                Improve.AsicStageName(r.from), Improve.AsicStageName(r.to))
+        elseif r.asic then
+            line = string.format('{%s}%s  слот %d: неудача, осталась на %s', COLORS.RED, when, r.slot or 0, Improve.AsicStageName(r.from))
         elseif r.ok then
             line = string.format('{%s}%s  слот %d: %d -> %d ур., успех', COLORS.GREEN, when, r.slot or 0, r.from or 0, r.to or 0)
         else
@@ -10785,7 +11319,9 @@ end
 -- Одна плитка видеокарты
 function Draw.ImproveCardTile(i, v, w, isCurrent, isSelected)
     local known = v.levelKnown ~= false
+    local isAsic = (tonumber(v.cardType) or 0) == 3
     local lvlText = known and string.format('%d ур.', v.level or 0) or '? ур.'
+    if isAsic then lvlText = string.format('ASIC %d', v.level or 0) end
     if v.storageUpgrade then lvlText = lvlText .. '  ХР+' end
     local label = u8(string.format('%s\nслот %d', lvlText, v.slot or 0)) .. '##imp_card' .. i
 
@@ -10807,10 +11343,11 @@ function Draw.ImproveCardTile(i, v, w, isCurrent, isSelected)
 
     if imgui.IsItemHovered() then
         local unit = (tonumber(v.cardType) or 1) == 2 and 'ASC' or 'BTC'
+        local levelText = known and string.format('%d из 10', v.level or 0) or 'неизвестен'
+        if isAsic then levelText = string.format('ASIC %d из %d', v.level or 0, ASIC_MAX_LEVEL) end
         local tip = string.format('Слот %d\nУровень: %s\nХранилище: %s', v.slot or 0,
-            known and string.format('%d из 10', v.level or 0) or 'неизвестен',
-            v.storageUpgrade and 'улучшено' or 'не улучшено')
-        local hourly = known and GPU_HOURLY_BY_LEVEL[tonumber(v.level) or 0]
+            levelText, v.storageUpgrade and 'улучшено' or 'не улучшено')
+        local hourly = known and not isAsic and GPU_HOURLY_BY_LEVEL[tonumber(v.level) or 0]
         if hourly then tip = tip .. string.format('\nДоход: %.6f %s в час', hourly, unit) end
         if isCurrent then
             tip = tip .. '\n\nСейчас точится'
@@ -10875,7 +11412,9 @@ function Draw.ImproveProcessTab()
     imgui.Separator()
     Draw.ImproveSession()
     imgui.Spacing()
-    Draw.SectionTitle(settings.improve.typeCards == 2 and 'Видеокарты Arizona' or 'Видеокарты')
+    local section = settings.improve.typeCards == 2 and 'Видеокарты Arizona' or 'Видеокарты'
+    if Improve.IsAsicMode() then section = 'Видеокарты 10 ур. и ASIC' end
+    Draw.SectionTitle(section)
     Draw.ImproveCardTools()
     Draw.ImproveCardGrid()
 end
@@ -10968,6 +11507,9 @@ function Draw.ImproveSettingsTab()
         improve.select = 0
         improve.selectSlot = nil
     end
+    if Improve.IsAsicMode() then
+        imgui.TextDisabled(u8'Режим "До ASIC": точатся только обычные (BTC) карты, тип карт не важен.')
+    end
 
     Draw.ImproveRowLabel('Какие карты:', labelW)
     local which = Draw.ImproveSegment('imp_set_which', { 'Все по очереди', 'Одну выбранную' }, settings.improve.menuAll and 1 or 2, locked)
@@ -10990,24 +11532,32 @@ function Draw.ImproveSettingsTab()
         end
     end
 
-    Draw.ImproveRowLabel('Точить до:', labelW)
-    imgui.PushItemWidth(-1)
-    local _maxLevel = imgui.new.int(settings.improve.maxLevel or 2)
-    if imgui.SliderInt('##imp_set_level', _maxLevel, 2, 10, u8('%d ур.')) then
-        settings.improve.maxLevel = _maxLevel[0]
-        Storage.SaveSettings()
+    if Improve.IsAsicMode() then
+        Draw.ImproveAsicTarget('imp_set_asic', labelW, locked)
+    else
+        Draw.ImproveRowLabel('Точить до:', labelW)
+        imgui.PushItemWidth(-1)
+        local _maxLevel = imgui.new.int(settings.improve.maxLevel or 2)
+        if imgui.SliderInt('##imp_set_level', _maxLevel, 2, 10, u8('%d ур.')) then
+            settings.improve.maxLevel = _maxLevel[0]
+            Storage.SaveSettings()
+        end
+        imgui.PopItemWidth()
     end
-    imgui.PopItemWidth()
 
     local summary
-    if not settings.improve.menuAll then
+    if Improve.IsAsicMode() then
+        summary = string.format('Скрипт точит обычные карты 10 ур. и ASIC до ASIC %d. На каждую попытку сервер забирает первую по инвентарю видеокарту 1 ур.', Improve.AsicTarget())
+    elseif not settings.improve.menuAll then
         summary = string.format('Скрипт точит одну карту, которую вы выберете на вкладке "Процесс", до %d ур.', settings.improve.maxLevel or 2)
     elseif settings.improve.mode == 2 then
         summary = string.format('Скрипт точит все карты до %d ур. в том порядке, как они лежат в инвентаре.', settings.improve.maxLevel or 2)
     else
         summary = string.format('Скрипт точит все карты до %d ур., сначала самые слабые: так дешевле поднять общий доход.', settings.improve.maxLevel or 2)
     end
+    imgui.PushTextWrapPos(0)
     imgui.TextDisabled(u8(summary .. ' Карты, которые уже на цели, пропускаются.'))
+    imgui.PopTextWrapPos()
     if locked then
         imgui.TextColored(UI.Vec4('warnColor'), u8'Пока идёт заточка, тип карт, выбор и порядок не меняются.')
     end
@@ -11125,7 +11675,7 @@ function Improve.StatsForPeriod(days)
             for _, f in ipairs({ 'sessions', 'attempts', 'success', 'fail', 'oilsUsed', 'spent', 'time' }) do
                 sum[f] = sum[f] + (tonumber(day[f]) or 0)
             end
-            for lvl = 1, 9 do
+            for lvl = 1, IMPROVE_STATS_ROWS do
                 local src = (day.byLevel or {})[lvl] or {}
                 local dst = sum.byLevel[lvl]
                 dst.attempts = (dst.attempts or 0) + (src.attempts or 0)
@@ -11136,6 +11686,13 @@ function Improve.StatsForPeriod(days)
         end
     end
     return sum
+end
+
+-- Подпись перехода в статистике: 1..9 - уровни, 10..12 - шаги ASIC
+function Improve.StatsRowLabel(row)
+    if row <= 9 then return string.format('%d -> %d', row, row + 1) end
+    if row == 10 then return '10 -> ASIC 1' end
+    return string.format('ASIC %d -> %d', row - 10, row - 9)
 end
 
 -- Шанс в процентах строкой (для текста imgui знак процента удвоен)
@@ -11186,11 +11743,11 @@ function Draw.ImproveLogsSummary()
         imgui.TextDisabled(u8(h))
         imgui.NextColumn()
     end
-    for lvl = 1, 9 do
+    for lvl = 1, IMPROVE_STATS_ROWS do
         local row = st.byLevel[lvl] or {}
         local a, s = row.attempts or 0, row.success or 0
         if a > 0 then
-            imgui.Text(u8(string.format('%d -> %d', lvl, lvl + 1))); imgui.NextColumn()
+            imgui.Text(u8(Improve.StatsRowLabel(lvl))); imgui.NextColumn()
             imgui.Text(tostring(a)); imgui.NextColumn()
             imgui.Text(tostring(s)); imgui.NextColumn()
             local chance = s * 100.0 / a
