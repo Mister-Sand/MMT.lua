@@ -5,7 +5,7 @@
 script_authors('Sand')
 script_name('MMT | Mining Tool')
 script_description('Mining assistant TG: @Mister_Sand')
-script_version("2.6")
+script_version("2.7")
 
 -- =====================================================================================================================
 --                                                          Import
@@ -1700,7 +1700,12 @@ function FlashCollect.Start(hideWindow, fromCommand)
     flashCollect.hideWindow = hideWindow == true
     flashCollect.fromCommand = fromCommand == true
 
-    flashCollect.thread = RunThreadFresh(flashCollect.thread, FlashCollect.Process)
+    local started
+    flashCollect.thread, started = RunThreadFresh(flashCollect.thread, FlashCollect.Process)
+    if not started then
+        Chat.Add("Сбор через флешку: прошлый запуск ещё завершается, повторите через секунду", TYPECHATMESSAGES.WARNING)
+        return false
+    end
 
     return true
 end
@@ -1739,7 +1744,11 @@ function FlashCollect.Process()
     FlashCollect.ResetFlags()
     Chat.Add("Сбор через флешку: запускаю сбор со всех домов", TYPECHATMESSAGES.DEBUG)
     wait(100)
-    Interacting.Start("take", "flash")
+    -- сбор идёт в этом же потоке: отдельный поток отсюда ронял игру после пары домов
+    if not Interacting.RunInline("take", "flash") then
+        FlashCollect.Fail("Сбор через флешку: прошлый сбор ещё завершается, повторите через секунду",
+            TYPECHATMESSAGES.WARNING)
+    end
 end
 -- ===== Кэш уровней видеокарт =====
 
@@ -2895,7 +2904,9 @@ local function HandleStateCryptoServerMessage(color, text)
 
         if nowFillLiquid then
             Collect.SyncOnLiquid(stateCrypto.fillLiquidType)
-            stateCrypto.queueShelves[stateCrypto.progressShelves].fill = tonumber(nowFillLiquid)
+            -- сообщение может прийти, когда очередь уже сброшена или ещё не собрана
+            local cur = stateCrypto.queueShelves[stateCrypto.progressShelves]
+            if cur then cur.fill = tonumber(nowFillLiquid) end
             stateCrypto.waitFill = false
             stateCrypto.fillLiquidType = nil
             stateCrypto.fillLiquidLabel = nil
@@ -3253,12 +3264,12 @@ local function HandleTakeProfitDialog(dialogId, title)
     return DialogReturnVisibility()
 end
 
-local function HandleShelfDialog(dialogId, title, text)
+local function HandleShelfDialog(dialogId, title, text, style)
     if not (stateCrypto.work and title:find("Стойка") and title:find("Полка")) then
         return nil
     end
 
-    local actions = Parser.ShelfVideoCardData(text)
+    local actions = Parser.ShelfVideoCardData(text, style)
     local queueShelf = stateCrypto.queueShelves[stateCrypto.progressShelves]
     local onAction = nil
     local hasCollectableTakeAction = false
@@ -3362,12 +3373,12 @@ local function HandleShelfDialog(dialogId, title, text)
     return DialogReturnVisibility()
 end
 
-local function HandleLiquidChoiceDialog(dialogId, title, text)
+local function HandleLiquidChoiceDialog(dialogId, title, text, style)
     if not (stateCrypto.work and processes.fill and not stateCrypto.waitFill and title:find("Выберите тип жидкости")) then
         return nil
     end
 
-    local actions = Parser.LiquidData(text)
+    local actions = Parser.LiquidData(text, style)
     local counts = { btc = 0, supper_btc = 0, asc = 0 }
     local lines  = { btc = nil, supper_btc = nil, asc = nil }
 
@@ -3428,7 +3439,7 @@ local function HandleLiquidChoiceDialog(dialogId, title, text)
     return nil
 end
 
-local function HandleVideoCardSelectionDialog(dialogId, title, text)
+local function HandleVideoCardSelectionDialog(dialogId, title, text, style)
     if not title:find("Выберите видеокарту") then
         return nil
     end
@@ -3456,7 +3467,11 @@ local function HandleVideoCardSelectionDialog(dialogId, title, text)
         houses = {}
         housesBanks = {}
     end
-    shelves = Parser.ShelfData(text)
+    shelves = Parser.ShelfData(text, style)
+    Chat.Add(string.format("Сбор DEBUG: список полок, диалог %s, стиль %s, полок %d, первая: №%s -> строка %s",
+        tostring(dialogId), tostring(style), #shelves,
+        tostring(shelves[1] and shelves[1].shelf_number or '-'), tostring(shelves[1] and shelves[1].samp_line or '-')),
+        TYPECHATMESSAGES.DEBUG)
 
     if settings.main.autoFillEnabled and not stateCrypto.work and not openedViaFlash
         and not stateCrypto.autoFillNoLiquid then
@@ -3471,7 +3486,7 @@ local function HandleVideoCardSelectionDialog(dialogId, title, text)
         if needFill then
             lua_thread.create(function()
                 wait(50)
-                Interacting.Start("fill")
+                Interacting.RunInline("fill")
             end)
         end
     end
@@ -3479,7 +3494,7 @@ local function HandleVideoCardSelectionDialog(dialogId, title, text)
     return DialogReturnVisibility()
 end
 
-local function HandleHouseSelectionDialog(dialogId, title, text)
+local function HandleHouseSelectionDialog(dialogId, title, text, style)
     if not title:find("Выбор дома") then
         return nil
     end
@@ -3489,9 +3504,9 @@ local function HandleHouseSelectionDialog(dialogId, title, text)
     housesBanks ={}
 
     if text:find("Энергия") then
-        houses = Parser.HouseData(text)
+        houses = Parser.HouseData(text, style)
     elseif text:find("Баланс") then
-        housesBanks = Parser.HouseBankData(text)
+        housesBanks = Parser.HouseBankData(text, style)
     else
         return true
     end
@@ -3598,22 +3613,22 @@ function sampev.onShowDialog(dialogId, style, title, button1, button2, text)
         return handled
     end
 
-    handled = HandleShelfDialog(dialogId, title, text)
+    handled = HandleShelfDialog(dialogId, title, text, style)
     if handled ~= nil then
         return handled
     end
 
-    handled = HandleLiquidChoiceDialog(dialogId, title, text)
+    handled = HandleLiquidChoiceDialog(dialogId, title, text, style)
     if handled ~= nil then
         return handled
     end
 
-    handled = HandleVideoCardSelectionDialog(dialogId, title, text)
+    handled = HandleVideoCardSelectionDialog(dialogId, title, text, style)
     if handled ~= nil then
         return handled
     end
 
-    handled = HandleHouseSelectionDialog(dialogId, title, text)
+    handled = HandleHouseSelectionDialog(dialogId, title, text, style)
     if handled ~= nil then
         return handled
     end
@@ -4087,7 +4102,11 @@ function ShelfProcessor.process()
     stateCrypto.shelvesSkipped = 0
 
     if #stateCrypto.queueShelves == 0 then
-        Chat.Add("Отсутствуют полки для работы", TYPECHATMESSAGES.WARNING)
+        -- почему пусто: без этого по скриншоту не понять, видел ли скрипт полки вообще
+        local mode = processes.fill and "заливка" or processes.take and "сбор"
+            or processes.on and "включение" or processes.off and "отключение" or "нет режима"
+        Chat.Add(string.format("Отсутствуют полки для работы (полок в списке: %d, режим: %s, заливать при: %s)",
+            #shelves, mode, tostring(settings.main.fillFrom)), TYPECHATMESSAGES.WARNING)
         return "done"
     end
 
@@ -4400,6 +4419,32 @@ end
 
 function Interacting.Start(action, source)
     if stateCrypto.work then Chat.Add("Процесс уже запущен", TYPECHATMESSAGES.WARNING) end
+    if not Interacting.Prepare(action, source) then return false end
+
+    -- Занят ли поток, проверяем по running/yielded: на NeoMLoader status() отработавшего
+    -- потока может вернуть "suspended"
+    local _status = processInteractingThread and processInteractingThread:status() or nil
+    if _status == "running" or _status == "yielded" then
+        processInteractingThread:terminate()
+    else
+        processInteractingThread = RunThreadFresh(processInteractingThread, Interacting.Process)
+    end
+end
+
+--- Запуск из уже работающего потока (флешка, автозаливка): процесс идёт прямо в нём.
+--- Новый поток, созданный внутри потока, который вскоре завершается, роняет игру:
+--- на ПК в lua51.dll при сборке мусора, на NeoMLoader - через несколько секунд после старта
+--- @return boolean started false - другой процесс ещё идёт, ничего не запущено
+function Interacting.RunInline(action, source)
+    if stateCrypto.work or ThreadBusy(processInteractingThread) then return false end
+    if not Interacting.Prepare(action, source) then return false end
+    Interacting.Process()
+    return true
+end
+
+--- Сбросить прошлый процесс и выставить флаги нового действия
+--- @return boolean ok false - неизвестное действие
+function Interacting.Prepare(action, source)
     Interacting.Deactivate()
 
     collectStats = { total = { BTC = 0, ASC = 0 }, house = {}, summary = Collect.NewSummary(source) }
@@ -4424,14 +4469,7 @@ function Interacting.Start(action, source)
         return false
     end
 
-    -- Занят ли поток, проверяем по running/yielded: на NeoMLoader status() отработавшего
-    -- потока может вернуть "suspended"
-    local _status = processInteractingThread and processInteractingThread:status() or nil
-    if _status == "running" or _status == "yielded" then
-        processInteractingThread:terminate()
-    else
-        processInteractingThread = RunThreadFresh(processInteractingThread, Interacting.Process)
-    end
+    return true
 end
 
 function Interacting.Process()
@@ -4969,7 +5007,8 @@ function Improve.RefreshOils(async)
 
     if async then
         -- ждать /stats уходим в отдельный поток; он создан заранее приостановленным,
-        -- потому что RefreshOils зовут в том числе из фонового потока
+        -- потому что RefreshOils зовут в том числе из фонового потока.
+        -- Если прошлый поток ещё не вышел из цикла ожидания, он увидит новый busy и дождётся этого /stats
         improve.oilsThread = RunThreadFresh(improve.oilsThread, Improve.OilsWaitProcess)
     else
         Improve.OilsWaitProcess()
@@ -7404,7 +7443,7 @@ function Farmer.HandleDialog(dialogId, style, title, text)
             if mode then
                 lua_thread.create(function()
                     wait(50)
-                    Farmer.Start(mode)
+                    Farmer.RunInline(mode)
                 end)
             end
         end
@@ -7796,7 +7835,19 @@ function Farmer.Start(mode)
         return
     end
     farmer.mode = mode
-    farmer.thread = RunThreadFresh(farmer.thread, Farmer.Process)
+    local started
+    farmer.thread, started = RunThreadFresh(farmer.thread, Farmer.Process)
+    if not started then
+        Chat.Add("Ферма: прошлый процесс ещё завершается, повторите через секунду", TYPECHATMESSAGES.WARNING)
+    end
+end
+
+--- Автодействие при открытии меню: процесс идёт прямо в потоке, который создал обработчик
+--- диалога. Новый поток изнутри этого короткого потока ронял бы игру (см. Interacting.RunInline)
+function Farmer.RunInline(mode)
+    if farmer.active or ThreadBusy(farmer.thread) then return end
+    farmer.mode = mode
+    Farmer.Process()
 end
 
 function Farmer.Cancel()
@@ -8032,7 +8083,7 @@ function Miner.HandleDialog(dialogId, style, title, text)
             if mode then
                 lua_thread.create(function()
                     wait(50)
-                    Miner.Start(mode)
+                    Miner.RunInline(mode)
                 end)
             end
         end
@@ -8427,7 +8478,18 @@ function Miner.Start(mode)
         return
     end
     miner.mode = mode
-    miner.thread = RunThreadFresh(miner.thread, Miner.Process)
+    local started
+    miner.thread, started = RunThreadFresh(miner.thread, Miner.Process)
+    if not started then
+        Chat.Add("Майнер: прошлый процесс ещё завершается, повторите через секунду", TYPECHATMESSAGES.WARNING)
+    end
+end
+
+--- Автодействие при открытии меню майнера - как Farmer.RunInline
+function Miner.RunInline(mode)
+    if miner.active or ThreadBusy(miner.thread) then return end
+    miner.mode = mode
+    Miner.Process()
 end
 
 function Miner.Cancel()
@@ -8887,7 +8949,19 @@ end
 Storage.LoadCardLevels()
 
 
-function Parser.HouseData(text)
+-- Номер пункта списка для sampSendDialogResponse по номеру строки текста (с 1).
+-- Строка-заголовок есть только у стиля 5 (таблица с заголовками). Раньше заголовок
+-- считался всегда, и если сервер присылал список без него, все номера съезжали на один:
+-- первая полка не открывалась вовсе. Без стиля - прежнее поведение (defaultHeader)
+function Util.DialogItemIndex(lineIndex, style, defaultHeader)
+    local header = defaultHeader or 0
+    if style ~= nil then
+        header = (tonumber(style) == 5) and 1 or 0
+    end
+    return lineIndex - 1 - header
+end
+
+function Parser.HouseData(text, style)
     houses = {}
 
     local results = {}
@@ -8950,7 +9024,7 @@ function Parser.HouseData(text)
 
                 if bankNow and bankMax and not CheckHouseInBlackList(houseNum) then
                     table.insert(results, {
-                        samp_line = lineIndex - 2,
+                        samp_line = Util.DialogItemIndex(lineIndex, style, 1),
                         house_number = tonumber(houseNum),
                         city = city,
                         tax = tax or 0,
@@ -8967,7 +9041,7 @@ function Parser.HouseData(text)
 
     return results
 end
-function Parser.HouseBankData(text)
+function Parser.HouseBankData(text, style)
     housesBanks = {}
 
     local results = {}
@@ -9022,7 +9096,7 @@ function Parser.HouseBankData(text)
 
             if houseNum and city ~= "" and bankNow and not CheckHouseInBlackList(houseNum) then
                 table.insert(results, {
-                    samp_line = lineIndex - 2,
+                    samp_line = Util.DialogItemIndex(lineIndex, style, 1),
                     house_number = tonumber(houseNum),
                     city = city,
                     bankNow = bankNow,
@@ -9034,7 +9108,7 @@ function Parser.HouseBankData(text)
 
     return results
 end
-function Parser.ShelfData(text)
+function Parser.ShelfData(text, style)
     shelves = {}
     housesData[stateCrypto.activeHouseID] = { work_vc = 0, max_collect = 0, min_liquid = 0}
     local house_data = housesData[tostring(stateCrypto.activeHouseID)]
@@ -9063,7 +9137,7 @@ function Parser.ShelfData(text)
 
             table.insert(results, {
                 shelf_number = tonumber(shelfNum),
-                samp_line = lineIndex - 2,
+                samp_line = Util.DialogItemIndex(lineIndex, style, 1),
                 status = status:gsub("^%s+", ""):gsub("%s+$", ""),
                 color_code = colorCode,
                 profit = maxProfit,
@@ -9091,7 +9165,7 @@ function Parser.ShelfData(text)
             for shelfNum, colorCode, status, profit, currency, level, percentage in string.gmatch(line, patternSingle) do
                 table.insert(results, {
                     shelf_number = tonumber(shelfNum),
-                    samp_line = lineIndex - 2,
+                    samp_line = Util.DialogItemIndex(lineIndex, style, 1),
                     status = status:gsub("^%s+", ""):gsub("%s+$", ""),
                     color_code = colorCode,
                     profit = tonumber(profit),
@@ -9116,7 +9190,7 @@ function Parser.ShelfData(text)
     return results
 end
 
-function Parser.ShelfVideoCardData(text)
+function Parser.ShelfVideoCardData(text, style)
     local results = {}
     local lines = {}
 
@@ -9141,7 +9215,7 @@ function Parser.ShelfVideoCardData(text)
                 table.insert(results, {
                     action = pattern.action,
                     count = _countInt,
-                    samp_line = lineIndex - 1
+                    samp_line = Util.DialogItemIndex(lineIndex, style, 0)
                 })
             end
         end
@@ -9150,7 +9224,7 @@ function Parser.ShelfVideoCardData(text)
     return results
 end
 
-function Parser.LiquidData(text)
+function Parser.LiquidData(text, style)
     local results = {}
     local lines = {}
 
@@ -9171,7 +9245,7 @@ function Parser.LiquidData(text)
                 table.insert(results, {
                     action = pattern.action,
                     count = tonumber(countLiquid),
-                    samp_line = lineIndex - 2
+                    samp_line = Util.DialogItemIndex(lineIndex, style, 1)
                 })
             end
         end
@@ -9271,24 +9345,40 @@ IS_NEOMLOADER = string.find(string.lower(tostring(getWorkingDirectory() or "")),
 --- NeoMLoader: повторный run() уже запускавшегося потока роняет игру (SIGSEGV в LuaThread::run),
 --- status() после terminate() или завершения может вернуть "suspended" - поэтому всегда новый поток.
 --- MoonLoader/MonetLoader: перезапускаем прежний поток, созданный заранее в main. Новый поток,
---- созданный внутри работающего потока, падает в lua51.dll, когда тот поток завершается
---- (/mmtflash: поток флешки запускает сбор последней строкой и сразу заканчивается)
+--- созданный внутри работающего потока, падает в lua51.dll, когда тот поток завершается.
+--- На NeoMLoader новый поток создаётся всегда, поэтому из короткоживущего потока сюда не
+--- приходим вовсе: такие места запускают процесс прямо в себе (Interacting.RunInline и т.п.)
+--- Прежний поток ещё жив (например, доживает после отмены) - новый не создаём: старт часто
+--- идёт из другого потока (фоновый цикл, поток после открытия диалога), и это был бы поток
+--- в потоке. Вызывающий узнаёт об этом по второму значению
 ---@param thread table|nil Прежний поток lua_thread
 ---@param entryPoint function Функция потока
 ---@return table thread Запущенный поток - его нужно сохранить вместо прежнего
+---@return boolean started false - прежний поток ещё работает, ничего не запущено
+--- Поток ещё работает (running или ждёт в wait). "suspended" не считаем: на NeoMLoader так
+--- может отвечать и уже отработавший поток
+function ThreadBusy(thread)
+    local _status = thread and thread:status() or nil
+    return _status == "running" or _status == "yielded"
+end
+
 function RunThreadFresh(thread, entryPoint)
+    local _status = thread and thread:status() or nil
+    if _status == "running" or _status == "yielded" then
+        return thread, false
+    end
     if not IS_NEOMLOADER and thread
-        and (thread:status() == "suspended" or thread:status() == "dead")
+        and (_status == "suspended" or _status == "dead")
     then
         thread:run()
-        return thread
+        return thread, true
     end
     if not IS_NEOMLOADER then
-        return lua_thread.create(entryPoint)
+        return lua_thread.create(entryPoint), true
     end
     thread = lua_thread.create_suspended(entryPoint)
     thread:run()
-    return thread
+    return thread, true
 end
 
 --- Хватит ли в пакете байт на строку: offset - сколько байт уже прочитано от начала пакета
@@ -10072,7 +10162,7 @@ function Draw.ResourceLogsGraph(cfg, dayKeys, names)
         if value > 0 then
             shown = true
             local percent = (dayTotal > 0) and (value / dayTotal * 100) or 0
-            imgui.BulletText(u8(string.format("%s: %s (%.1f%%)", tostring(name), Util.GetCommaValue(value), percent)))
+            imgui.BulletText(u8(string.format("%s: %s (%.1f%%%%)", tostring(name), Util.GetCommaValue(value), percent)))
         end
     end
     if not shown then
@@ -11254,7 +11344,7 @@ function Draw.ImproveSession()
 
     imgui.Text(u8(string.format('Сессия #%d - %s, %s', s.sessionId, s.active and 'идёт' or 'завершена', Improve.FormatDuration(dur))))
     imgui.TextColoredRGB(string.format(
-        'Попыток: %d   {%s}Успехов: %d (%d%%%%){%s}   {%s}Неудач: %d{%s}   Смазки: %d   Потрачено: $%s',
+        'Попыток: %d   {%s}Успехов: %d (%d%%){%s}   {%s}Неудач: %d{%s}   Смазки: %d   Потрачено: $%s',
         att, COLORS.GREEN, s.success or 0, rate, COLORS.WHITE, COLORS.RED, s.fail or 0, COLORS.WHITE,
         s.oilsUsed or 0, Util.GetCommaValue(math.floor(tonumber(s.spent) or 0))
     ))
@@ -12546,7 +12636,7 @@ function Draw.Settings()
                     local totalBonus = CalcHouseIncomeBonusPercent(houseKey)
 
                     imgui.Separator()
-                    imgui.Text(u8(string.format("Дом №%s | Итоговый бонус: +%.2f%%", houseKey, totalBonus)))
+                    imgui.Text(u8(string.format("Дом №%s | Итоговый бонус: +%.2f%%%%", houseKey, totalBonus)))
 
                     imgui.SameLine()
                     if imgui.RightButton(u8("Удалить##income_remove_" .. houseKey), imgui.ImVec2(UI.Scale(120), 0)) then
@@ -13022,10 +13112,17 @@ function Draw.Settings()
     imgui.EndChild()
 end
 
+-- Полоса прогресса по очереди домов/полок. Очередь бывает пустой (например, при заливке
+-- в доме нечего доливать): деление дало бы inf или NaN, а такое значение в imgui - не число
+function Draw.QueueProgress(prefix, progress, queue)
+    local total = #(queue or {})
+    if not stateCrypto.work or total == 0 then return end
+    local done = math.maxEx(0, math.minEx(total, tonumber(progress) or 0))
+    imgui.ProgressBar(done / total, imgui.ImVec2(-1, 0), u8(prefix) .. done .. "/" .. total)
+end
+
 function Draw.HousesBank()
-    if stateCrypto.work then
-        imgui.ProgressBar(stateCrypto.progressHousesBank/#stateCrypto.queueHousesBank,imgui.ImVec2(-1,0), u8"Дом "..stateCrypto.progressHousesBank.."/"..#stateCrypto.queueHousesBank)
-    end
+    Draw.QueueProgress("Дом ", stateCrypto.progressHousesBank, stateCrypto.queueHousesBank)
 
     local btnTitle = settings.main.bankFillToTarget and u8"Заполнить до цели" or u8"Заполнить до максимума"
     if imgui.ButtonClickable(not stateCrypto.work, btnTitle, imgui.ImVec2(-1, 0)) then
@@ -13114,12 +13211,8 @@ function Draw.Houses()
         Interacting.Start("on")
     end
 
-    if stateCrypto.work then
-        imgui.ProgressBar(stateCrypto.progressHouses/#stateCrypto.queueHouses,imgui.ImVec2(-1,0), u8"Дом "..stateCrypto.progressHouses.."/"..#stateCrypto.queueHouses)
-    end
-    if stateCrypto.work then
-        imgui.ProgressBar(stateCrypto.progressShelves/#stateCrypto.queueShelves,imgui.ImVec2(-1,0), u8"Полка "..stateCrypto.progressShelves.."/"..#stateCrypto.queueShelves)
-    end
+    Draw.QueueProgress("Дом ", stateCrypto.progressHouses, stateCrypto.queueHouses)
+    Draw.QueueProgress("Полка ", stateCrypto.progressShelves, stateCrypto.queueShelves)
 
     imgui.Separator()
 
@@ -13259,15 +13352,13 @@ function Draw.Shelves()
     if imgui.ButtonClickable(not stateCrypto.work, fa.PAUSE .. u8"\tОтключить карты", imgui.ImVec2(-1, 0)) then
         Interacting.Start("off")
     end
-    if stateCrypto.work then
-        imgui.ProgressBar(stateCrypto.progressShelves/#stateCrypto.queueShelves,imgui.ImVec2(-1,0), stateCrypto.progressShelves.."/"..#stateCrypto.queueShelves)
-    end
+    Draw.QueueProgress("", stateCrypto.progressShelves, stateCrypto.queueShelves)
 
     local currentHouseNumber = tonumber(stateCrypto.activeHouseID)
     local currentHouseBonusPercent = CalcHouseIncomeBonusPercent(currentHouseNumber)
     local inc = GetIncomeSettings()
     if currentHouseNumber and currentHouseNumber >= 0 then
-        imgui.Text(u8(string.format("Дом №%d | Бонус доходности: +%.2f%%", currentHouseNumber, currentHouseBonusPercent)))
+        imgui.Text(u8(string.format("Дом №%d | Бонус доходности: +%.2f%%%%", currentHouseNumber, currentHouseBonusPercent)))
     end
 
     imgui.Separator()
@@ -13566,13 +13657,19 @@ function imgui.TextColoredRGB(text)
                 end
                 w = w:sub(1, n - 1) .. w:sub(k + 1, #w)
             end
+            -- TextColored/Text - это printf: одиночный "%" из процентов охлаждения и т.п.
+            -- читается как формат, на части сборок imgui (NeoMLoader) это роняет игру
             if text[0] then
                 for i = 0, #text do
-                    imgui.TextColored(colors_[i] or colors, u8(text[i]))
+                    local part = u8(text[i]):gsub('%%', '%%%%')
+                    imgui.TextColored(colors_[i] or colors, part)
                     imgui.SameLine(nil, 0)
                 end
                 imgui.NewLine()
-            else imgui.Text(u8(w)) end
+            else
+                local line = u8(w):gsub('%%', '%%%%')
+                imgui.Text(line)
+            end
         end
     end
     render_text(text)
