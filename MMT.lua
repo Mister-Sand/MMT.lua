@@ -5,7 +5,7 @@
 script_authors('Sand')
 script_name('MMT | Mining Tool')
 script_description('Mining assistant TG: @Mister_Sand')
-script_version("2.7")
+script_version("2.8")
 
 -- =====================================================================================================================
 --                                                          Import
@@ -71,7 +71,11 @@ local PATCHCONFIG = folderConfig..'MMT CFGs'..SEPORATORPATCH
 -- === Логи / статистика заточки видеокарт ===
 local IMPROVE_LOGS_DIR   = PATCHCONFIG .. 'logs' .. SEPORATORPATCH     -- папка для текстовых логов
 local IMPROVE_STATS_FILE = PATCHCONFIG .. 'ImproveStats.json'          -- файл со сводной статистикой
-local COLLECT_STATS_FILE = PATCHCONFIG .. 'CollectStats.json'          -- лог сбора криптовалюты по датам / домам
+local COLLECT_STATS_FILE = PATCHCONFIG .. 'CollectStats.json'          -- старый общий лог крипты, переносится в CollectLogs
+local COLLECT_LOGS_DIR = PATCHCONFIG .. 'CollectLogs' .. SEPORATORPATCH  -- лог сбора крипты: файл на день + meta.json
+local COLLECT_META_FILE = COLLECT_LOGS_DIR .. 'meta.json'
+local COLLECT_JOURNAL_FILE = COLLECT_LOGS_DIR .. 'journal.txt'         -- выплаты, ещё не попавшие в файлы дней
+local COLLECT_LEGACY_JOURNAL_FILE = PATCHCONFIG .. 'CollectStats.journal'
 
 
 local GREENHOUSE_STATS_FILE = PATCHCONFIG .. 'GreenhouseStats.json'   -- лог сбора с теплиц по датам
@@ -146,6 +150,7 @@ local defaultSettings = {
         fillFrom = 50.0,
         -- С какой накопленной крипты подсвечивать дом красным (хранилище скоро переполнится)
         maxCollectAlert = 11.0,
+        houseTaxAlert = 60000,
         -- Типы сообщений в чат игры
         typeChatMessage = {
             messages = true,
@@ -178,6 +183,8 @@ local defaultSettings = {
         collectLogsView = "list",
         collectLogsPeriod = 7,
         collectLogMaxItemsPerHouseDay = 300,
+        -- сколько дней хранить лог сбора крипты (0 = без ограничения)
+        collectLogKeepDays = 90,
         -- Отображение доходности (что показывать в списке полок)
         income = {
             showPerHour             = true,  -- "/ч"
@@ -512,7 +519,8 @@ local collectStats = {
     house = {}  -- [house_number] = { BTC = 0, ASC = 0 }
 }
 local collectLogStore = { days = {}, meta = {} }
-local collectLogSave = { dirty = false, lastAt = 0, minInterval = 2 }
+-- changedAt - последняя выплата; полный файл переписываем только в простое (см. Storage.TickCollectLogStore)
+local collectLogSave = { dirty = false, dirtyDays = {}, metaDirty = false, lastAt = 0, changedAt = 0, idleDelay = 3, cleanupDay = nil }
 local collectReminder = {
     lastTickAt = 0,
     game = {},               -- [событие] = { notifiedAt, retryAt, pending } - напоминания в игре
@@ -618,6 +626,8 @@ local Util = {}
 local Farmer = {}
 local Miner = {}
 local Greenhouse = {}
+-- Утилиты для работы с диалогами (очередь ответов нужна и заточке выше по файлу)
+local DialogUtils = {}
 function Util.EnsureDirectoryExists(path)
     local currentPath = ""
     for folder in string.gmatch(path, "[^/\\]+") do
@@ -2446,8 +2456,7 @@ function Improve.HandleNewStyleChooseDialog(dialogId, title, text)
 
         improve.cef.probeDone = true
         sampSendDialogResponse(dialogId, 0, 0, '')
-        lua_thread.create(function()
-            wait(200)
+        DialogUtils.Defer(200, function()
             Improve.ShowMobileStatusDialog(true)
         end)
         return true
@@ -2718,9 +2727,6 @@ end
 --                           Class
 -- --------------------------------------------------------
 
--- Утилиты для работы с диалогами в Interacting
-local DialogUtils = {}
-
 -- Класс для обработки домов
 local HouseProcessor = {}
 
@@ -2798,6 +2804,9 @@ function main()
         end)
     end
 
+    -- Очередь ответов на диалоги: один поток на всё время работы скрипта
+    DialogUtils.StartDispatcher()
+
     -- Фоновый поток заточки
     lua_thread.create(function()
         while true do
@@ -2863,8 +2872,10 @@ function main()
             Collect.ReminderTick()
             Collect.TgTick()
             Collect.SyncTick()
+            Collect.SyncSaveTick()
             Mirage.Tick()
             Storage.FlushResourceLogs()
+            Storage.TickCollectLogStore()
         end
     end)
 
@@ -3057,8 +3068,7 @@ function Improve.HandleStorageUpgradeServerMessage(text)
         Improve.Say("Видеокарта уже улучшена, переходим к следующей")
         Improve.LogAdd("ERROR", "Получено сообщение о уже увеличен объём хранение криптовалюты")
 
-        lua_thread.create(function ()
-            wait(settings.deley.improve_waitResult or 600)
+        DialogUtils.Defer(settings.deley.improve_waitResult or 600, function()
             local card = improve.videoCards[improve.currentIndex]
             if card then
                 card.storageUpgrade = true
@@ -3265,7 +3275,9 @@ local function HandleTakeProfitDialog(dialogId, title)
 end
 
 local function HandleShelfDialog(dialogId, title, text, style)
-    if not (stateCrypto.work and title:find("Стойка") and title:find("Полка")) then
+    -- в доме заголовок "Стойка №X | Полка №Y", на майнинг-ферме полок нет - только "Стойка №X"
+    local isShelfTitle = title:find("Полка") or title:find("Стойка №")
+    if not (stateCrypto.work and isShelfTitle and not title:find("Выберите видеокарту")) then
         return nil
     end
 
@@ -3978,17 +3990,82 @@ function DialogUtils.sendResponseAndWait(dialogId, button, listitem, input, wait
     return true
 end
 
--- Запускает поток, в котором ждем время на ответ и отвечаем
-function DialogUtils.waitAndSendDialogResponse(dialogId, button, listitem, input, waitRun)
-    lua_thread.create(function ()
-        waitRun = waitRun or settings.deley.waitRun
+-- Ответы на диалоги и короткие отложенные действия идут через одну очередь, её разбирает
+-- один постоянный поток (DialogUtils.StartDispatcher, создаётся в main). Раньше на каждый
+-- ответ создавался свой lua_thread: за сбор это сотни потоков, и на NeoMLoader игра
+-- намертво зависала посреди сбора.
+DialogUtils.queue = {}
+DialogUtils.dispatcherStarted = false
 
-        local timeout = os.clock() + waitRun/1000
-        while os.clock() < timeout do
-            wait(settings.deley.waitInterval)
+-- os.clock() на Android считает процессорное время, а задержки нужны в реальном
+function DialogUtils.Now()
+    if type(localClock) == 'function' then
+        local ok, value = pcall(localClock)
+        if ok and type(value) == 'number' then return value end
+    end
+    return os.clock()
+end
+
+--- Выполнить fn через delayMs из потока очереди. Внутри fn нельзя вызывать wait()
+function DialogUtils.Defer(delayMs, fn)
+    if not DialogUtils.dispatcherStarted then
+        -- очередь ещё не запущена (событие пришло раньше main) - по-старому
+        lua_thread.create(function()
+            wait(tonumber(delayMs) or 0)
+            fn()
+        end)
+        return
+    end
+    table.insert(DialogUtils.queue, {
+        at = DialogUtils.Now() + (tonumber(delayMs) or 0) / 1000,
+        fn = fn,
+    })
+end
+
+--- Отправляет всё, чему подошло время, в порядке постановки
+function DialogUtils.FlushQueue()
+    local queue = DialogUtils.queue
+    if #queue == 0 then return end
+
+    local now = DialogUtils.Now()
+    local due, rest = {}, {}
+    for _, item in ipairs(queue) do
+        if now >= item.at then
+            table.insert(due, item)
+        else
+            table.insert(rest, item)
         end
+    end
+    if #due == 0 then return end
+    -- очередь подменяем до вызовов: fn может поставить в неё новые задания
+    DialogUtils.queue = rest
 
-        sampSendDialogResponse(dialogId, button, listitem, input or "")
+    for _, item in ipairs(due) do
+        local ok, err = pcall(item.fn)
+        if not ok then
+            print("[MMT] очередь диалогов: " .. tostring(err))
+        end
+    end
+end
+
+--- Единственный поток очереди: создаётся один раз из main и живёт до выгрузки скрипта
+function DialogUtils.StartDispatcher()
+    if DialogUtils.dispatcherStarted then return end
+    DialogUtils.dispatcherStarted = true
+    lua_thread.create(function()
+        while true do
+            wait(0)
+            DialogUtils.FlushQueue()
+        end
+    end)
+end
+
+-- Отвечает на диалог через waitRun мс (по умолчанию settings.deley.waitRun) без нового потока
+function DialogUtils.waitAndSendDialogResponse(dialogId, button, listitem, input, waitRun)
+    waitRun = tonumber(waitRun or settings.deley.waitRun) or 0
+    input = input or ""
+    DialogUtils.Defer(waitRun, function()
+        sampSendDialogResponse(dialogId, button, listitem, input)
     end)
 end
 
@@ -4531,7 +4608,8 @@ function Interacting.Deactivate(reason)
     Collect.SyncBankEnd("interrupted", reason or stateCrypto.stopReason or "остановлено")
     stateCrypto.pendingDeposit = 0
     stateCrypto.stopReason = nil
-    Storage.FlushCollectLogStore()
+    -- лог сбора и очередь облака сохранит фон (Storage.TickCollectLogStore / Collect.SyncSaveTick),
+    -- когда stateCrypto.work станет false - здесь синхронная запись давала фриз
     stateCrypto.work = false
     stateCrypto.waitFill = false
     stateCrypto.waitDep = false
@@ -5604,55 +5682,272 @@ function Storage.SaveSettings()
     end
 end
 
+--- Срок хранения логов крипты в днях (0 = без ограничения)
+function Collect.LogKeepDays()
+    return math.maxEx(0, math.floor(tonumber(settings.main and settings.main.collectLogKeepDays) or 90))
+end
+
+--- Самый старый день, который ещё хранится; nil - храним всё
+function Collect.LogCutoffKey()
+    local keep = Collect.LogKeepDays()
+    if keep <= 0 then return nil end
+    return os.date('%Y-%m-%d', os.time() - (keep - 1) * 86400)
+end
+
+function Storage.CollectDayFile(dateKey)
+    return COLLECT_LOGS_DIR .. dateKey .. '.json'
+end
+
+function Storage.MarkCollectDayDirty(dateKey)
+    collectLogSave.dirtyDays[dateKey] = true
+    collectLogSave.metaDirty = true
+    collectLogSave.dirty = true
+end
+
+function Storage.NormalizeCollectDay(day)
+    if type(day) ~= "table" then return nil end
+    day.total = type(day.total) == "table" and day.total or { BTC = 0, ASC = 0 }
+    day.houses = type(day.houses) == "table" and day.houses or {}
+    return day
+end
+
+function Storage.FileExists(path)
+    return lfs.attributes(path, "mode") == "file"
+end
+
+-- Лог крипты хранится по файлу на день: CollectLogs/ГГГГ-ММ-ДД.json, плюс meta.json
+-- (последний сбор, счётчик журнала). Раньше всё лежало в одном CollectStats.json и
+-- каждое сохранение перекодировало всю историю
 function Storage.LoadCollectLogStore()
-    local data = Storage.LoadJSON(COLLECT_STATS_FILE)
-    if type(data) ~= "table" then
-        collectLogStore = {
-            days = {},
-            meta = {}
-        }
-        return
-    end
-
-    data.days = type(data.days) == "table" and data.days or {}
-    data.meta = type(data.meta) == "table" and data.meta or {}
-
-    if type(data.meta.lastCollect) ~= "table" then
-        data.meta.lastCollect = nil
-    end
-
-    collectLogStore = data
-
-    if Collect.TrimLogStoreDetails() then
+    -- несохранённое в памяти сначала сбрасываем на диск, иначе перечитывание его потеряет
+    if collectLogSave.dirty and not stateCrypto.work then
         Storage.SaveCollectLogStore()
+    end
+
+    Util.EnsureDirectoryExists(COLLECT_LOGS_DIR)
+    local meta = Storage.LoadJSON(COLLECT_META_FILE)
+    meta = type(meta) == "table" and meta or {}
+    if type(meta.lastCollect) ~= "table" then meta.lastCollect = nil end
+
+    collectLogStore = { days = {}, meta = meta }
+    collectLogSave.dirtyDays = {}
+    collectLogSave.metaDirty = false
+    collectLogSave.dirty = false
+
+    local cutoff = Collect.LogCutoffKey()
+    local seqMax = tonumber(meta.journalSeq) or 0
+    local names = {}
+    pcall(function()
+        for name in lfs.dir(COLLECT_LOGS_DIR) do table.insert(names, name) end
+    end)
+    for _, name in ipairs(names) do
+        local dateKey = name:match('^(%d%d%d%d%-%d%d%-%d%d)%.json$')
+        if dateKey then
+            if cutoff and dateKey < cutoff then
+                Storage.RemoveCollectDayFile(dateKey)
+            else
+                local day = Storage.NormalizeCollectDay(Storage.LoadJSON(COLLECT_LOGS_DIR .. name))
+                if day then
+                    collectLogStore.days[dateKey] = day
+                    seqMax = math.maxEx(seqMax, tonumber(day.journalSeq) or 0)
+                end
+            end
+        end
+    end
+    meta.journalSeq = seqMax
+
+    Storage.MigrateLegacyCollectLog()
+
+    -- выплаты, записанные в журнал после последнего сохранения своего дня
+    Storage.ReplayCollectJournal(COLLECT_JOURNAL_FILE, nil)
+    if not collectLogSave.dirty then
+        -- в журнале только то, что уже лежит в файлах дней
+        os.remove(COLLECT_JOURNAL_FILE)
+    end
+
+    Collect.TrimLogStoreDetails()
+    Collect.CleanupOldCollectLogs()
+    collectLogSave.changedAt = 0
+end
+
+--- Старый общий CollectStats.json раскладываем по дням один раз. Сам файл не удаляем,
+--- а откладываем как CollectStats.json.migrated
+function Storage.MigrateLegacyCollectLog()
+    local hasLegacy = Storage.FileExists(COLLECT_STATS_FILE)
+    if not hasLegacy and not Storage.FileExists(COLLECT_LEGACY_JOURNAL_FILE) then return end
+
+    local legacy = hasLegacy and Storage.LoadJSON(COLLECT_STATS_FILE) or {}
+    legacy = type(legacy) == "table" and legacy or {}
+    local legacyMeta = type(legacy.meta) == "table" and legacy.meta or {}
+    local meta = collectLogStore.meta
+
+    for dateKey, day in pairs(type(legacy.days) == "table" and legacy.days or {}) do
+        dateKey = tostring(dateKey)
+        if dateKey:match('^%d%d%d%d%-%d%d%-%d%d$') and not collectLogStore.days[dateKey] then
+            day = Storage.NormalizeCollectDay(day)
+            if day then
+                collectLogStore.days[dateKey] = day
+                Storage.MarkCollectDayDirty(dateKey)
+            end
+        end
+    end
+
+    local last = legacyMeta.lastCollect
+    local currentAt = type(meta.lastCollect) == "table" and (tonumber(meta.lastCollect.timestamp) or 0) or 0
+    if type(last) == "table" and (tonumber(last.timestamp) or 0) > currentAt then
+        meta.lastCollect = last
+    end
+    meta.journalSeq = math.maxEx(tonumber(meta.journalSeq) or 0, tonumber(legacyMeta.journalSeq) or 0)
+    collectLogSave.metaDirty = true
+    collectLogSave.dirty = true
+
+    -- журнал старого формата (выплаты, не попавшие в CollectStats.json)
+    Storage.ReplayCollectJournal(COLLECT_LEGACY_JOURNAL_FILE, tonumber(legacyMeta.journalSeq) or 0)
+
+    if Storage.SaveCollectLogStore() then
+        if hasLegacy then
+            os.remove(COLLECT_STATS_FILE .. '.migrated')
+            os.rename(COLLECT_STATS_FILE, COLLECT_STATS_FILE .. '.migrated')
+        end
+        os.remove(COLLECT_LEGACY_JOURNAL_FILE)
+        print("[MMT] Лог сбора крипты разложен по дням в " .. COLLECT_LOGS_DIR)
     end
 end
 
+-- Журнал: одна строка на выплату. Во время сбора файлы лога не переписываются - выплата
+-- дописывается строкой сюда, а файлы дней сохраняются фоном, когда сбор закончен.
+-- Формат строки: seq \t timestamp \t дата \t время \t дом \t валюта \t сумма
+function Storage.AppendCollectJournal(seq, timestamp, dateKey, timeKey, houseId, currency, amount)
+    local line = table.concat({
+        tostring(seq), tostring(timestamp), dateKey, timeKey,
+        tostring(houseId), tostring(currency), tostring(amount),
+    }, "\t") .. "\n"
+
+    local file = io.open(COLLECT_JOURNAL_FILE, "ab")
+    if not file then
+        Util.EnsureDirectoryExists(COLLECT_LOGS_DIR)
+        file = io.open(COLLECT_JOURNAL_FILE, "ab")
+    end
+    if not file then return false end
+    local ok = pcall(file.write, file, line)
+    file:close()
+    return ok
+end
+
+--- savedSeq = nil - строка пропускается, если её номер не больше journalSeq её дня (день уже
+--- сохранён вместе с ней); число - общий порог для журнала старого формата
+--- @return number replayed сколько выплат добавлено из журнала
+function Storage.ReplayCollectJournal(path, savedSeq)
+    local file = io.open(path, "rb")
+    if not file then return 0 end
+    local raw = file:read("*a") or ""
+    file:close()
+
+    local meta = collectLogStore.meta
+    local cutoff = Collect.LogCutoffKey()
+    local replayed = 0
+
+    for line in raw:gmatch("[^\n]+") do
+        local seq, ts, dateKey, timeKey, houseId, currency, amount =
+            line:match("^(%d+)\t(%d+)\t([^\t]+)\t([^\t]+)\t([^\t]*)\t([^\t]+)\t([^\t\r]+)")
+        seq = tonumber(seq)
+        if seq then
+            local day = collectLogStore.days[dateKey]
+            local threshold = savedSeq or (day and tonumber(day.journalSeq)) or 0
+            if seq > threshold and not (cutoff and dateKey < cutoff) then
+                if Collect.ApplyLogEntry(dateKey, timeKey, houseId, currency, amount, tonumber(ts), seq) then
+                    replayed = replayed + 1
+                end
+            end
+            meta.journalSeq = math.maxEx(tonumber(meta.journalSeq) or 0, seq)
+        end
+    end
+    return replayed
+end
+
+function Storage.RemoveCollectDayFile(dateKey)
+    local path = Storage.CollectDayFile(dateKey)
+    os.remove(path)
+    os.remove(path .. '.bak')
+end
+
+--- Пишет только изменённые дни (обычно один - сегодняшний) и meta.json
 function Storage.SaveCollectLogStore()
-    collectLogStore.days = collectLogStore.days or {}
-    collectLogStore.meta = collectLogStore.meta or {}
-    local success = Storage.SaveJSON(COLLECT_STATS_FILE, collectLogStore)
+    Util.EnsureDirectoryExists(COLLECT_LOGS_DIR)
+    local success = true
+
+    for dateKey in pairs(collectLogSave.dirtyDays) do
+        local day = collectLogStore.days[dateKey]
+        local ok = true
+        if day then
+            ok = Storage.SaveJSON(Storage.CollectDayFile(dateKey), day)
+        else
+            Storage.RemoveCollectDayFile(dateKey)
+        end
+        if ok then
+            collectLogSave.dirtyDays[dateKey] = nil
+        else
+            success = false
+        end
+    end
+
+    if collectLogSave.metaDirty then
+        if Storage.SaveJSON(COLLECT_META_FILE, collectLogStore.meta) then
+            collectLogSave.metaDirty = false
+        else
+            success = false
+        end
+    end
+
     if success then
         collectLogSave.dirty = false
         collectLogSave.lastAt = os.clock()
+        -- каждая выплата из журнала теперь лежит в файле своего дня
+        os.remove(COLLECT_JOURNAL_FILE)
     end
     return success
 end
 
-function Storage.RequestSaveCollectLogStore(force)
+--- Выплата уже в памяти и в журнале: файл дня перепишет фон, когда сбор закончится
+function Storage.RequestSaveCollectLogStore()
     collectLogSave.dirty = true
-    local now = os.clock()
-    if force or (now - (collectLogSave.lastAt or 0)) >= (collectLogSave.minInterval or 2) then
-        return Storage.SaveCollectLogStore()
-    end
-    return false
+    collectLogSave.changedAt = os.clock()
 end
 
+--- Немедленное сохранение. Во время сбора не вызывать
 function Storage.FlushCollectLogStore()
     if collectLogSave.dirty then
         return Storage.SaveCollectLogStore()
     end
     return true
+end
+
+--- Удалить дни старше срока хранения (из памяти и с диска)
+function Collect.CleanupOldCollectLogs()
+    collectLogSave.cleanupDay = os.date('%Y-%m-%d')
+    local cutoff = Collect.LogCutoffKey()
+    if not cutoff then return end
+    for dateKey in pairs(collectLogStore.days) do
+        if dateKey < cutoff then
+            collectLogStore.days[dateKey] = nil
+            collectLogSave.dirtyDays[dateKey] = nil
+            Storage.RemoveCollectDayFile(dateKey)
+        end
+    end
+end
+
+--- Фон: файлы пишем только когда сбор крипты не идёт и выплат не было пару секунд
+function Storage.TickCollectLogStore()
+    if stateCrypto.work then return end
+    if collectLogSave.cleanupDay ~= os.date('%Y-%m-%d') then
+        Collect.CleanupOldCollectLogs()
+    end
+    if not collectLogSave.dirty then return end
+    if (os.clock() - (collectLogSave.changedAt or 0)) < (collectLogSave.idleDelay or 3) then return end
+    if not Storage.SaveCollectLogStore() then
+        -- не вышло - журнал на месте, повторим позже
+        collectLogSave.changedAt = os.clock()
+    end
 end
 
 -- Логи теплиц и майнера пишутся с троттлингом в 2 секунды: если запись попала в паузу,
@@ -5706,10 +6001,11 @@ end
 function Collect.TrimLogStoreDetails()
     local maxItems = Collect.GetMaxLogItemsPerHouseDay()
     local changed = false
-    for _, dayData in pairs(collectLogStore.days or {}) do
+    for dateKey, dayData in pairs(collectLogStore.days or {}) do
         for _, houseData in pairs((dayData and dayData.houses) or {}) do
             if Collect.TrimHouseLogItems(houseData, maxItems) then
                 changed = true
+                Storage.MarkCollectDayDirty(dateKey)
             end
         end
     end
@@ -5734,17 +6030,6 @@ function Collect.GetLastCollectInfo()
     info.houseId = tostring(info.houseId or "0")
     info.currency = tostring(info.currency or "BTC")
     return info
-end
-
-function Collect.UpdateLastCollectInfo(houseId, currency, amount)
-    collectLogStore.meta = collectLogStore.meta or {}
-    collectLogStore.meta.lastCollect = {
-        timestamp = os.time(),
-        houseId = tostring(houseId or 0),
-        currency = tostring(currency or "BTC"),
-        amount = Collect.NormalizeCryptoAmount(amount),
-    }
-    Collect.GameState('crypto').retryAt = 0
 end
 
 function Collect.GetReminderThresholdSeconds()
@@ -6422,6 +6707,8 @@ end
 
 function onScriptTerminate(scr)
     if scr == thisScript() then
+        pcall(Storage.FlushCollectLogStore)
+        if collectReminder.sync.queueDirty then pcall(Collect.SyncSaveQueue) end
         Collect.TgShutdown()
     end
 end
@@ -6483,7 +6770,24 @@ function Collect.SyncQueue()
 end
 
 function Collect.SyncSaveQueue()
+    collectReminder.sync.queueDirty = false
     Storage.SaveJSON(Collect.SYNC_QUEUE_FILE, { events = Collect.SyncQueue() })
+end
+
+--- Очередь меняется после каждого дома и каждой отправки. Во время сбора крипты файл не
+--- переписываем (фриз на смене дома) - сохраняем фоном, когда сбор закончился
+function Collect.SyncRequestSave()
+    local sync = collectReminder.sync
+    sync.queueDirty = true
+    if not stateCrypto.work then
+        Collect.SyncSaveQueue()
+    end
+end
+
+function Collect.SyncSaveTick()
+    if collectReminder.sync.queueDirty and not stateCrypto.work then
+        Collect.SyncSaveQueue()
+    end
 end
 
 function Collect.SyncNewId(tag)
@@ -6526,7 +6830,7 @@ function Collect.SyncEnqueue(event)
     while #queue > Collect.SYNC_QUEUE_MAX do
         table.remove(queue, 1)
     end
-    Collect.SyncSaveQueue()
+    Collect.SyncRequestSave()
 end
 
 -- ----- Крипта: один дом = одно событие -----
@@ -6768,7 +7072,7 @@ function Collect.SyncOnResult(event, status, text)
                 break
             end
         end
-        Collect.SyncSaveQueue()
+        Collect.SyncRequestSave()
     end
 
     if status >= 200 and status < 300 then
@@ -6830,7 +7134,7 @@ function Collect.SyncTick()
     event.key_user = nil
     if not okEncode then
         table.remove(queue, 1)
-        Collect.SyncSaveQueue()
+        Collect.SyncRequestSave()
         return
     end
     local body = encoded:gsub('"' .. Collect.SYNC_EMPTY_ARRAY .. '"', '[]')
@@ -7230,14 +7534,13 @@ function Collect.PrintSummary()
     end
 end
 
-function Collect.AddLogEntry(houseId, currency, amount)
+--- Добавить выплату в лог в памяти (и при сборе, и при чтении журнала)
+--- @return boolean added
+function Collect.ApplyLogEntry(dateKey, timeKey, houseId, currency, amount, timestamp, seq)
     houseId = tostring(houseId or 0)
     currency = tostring(currency or "BTC")
     amount = Collect.NormalizeCryptoAmount(amount)
-    if amount <= 0 then return end
-
-    local dateKey = os.date('%Y-%m-%d')
-    local timeKey = os.date('%H:%M:%S')
+    if amount <= 0 or not dateKey then return false end
 
     collectLogStore.days[dateKey] = collectLogStore.days[dateKey] or {
         total = { BTC = 0, ASC = 0 },
@@ -7259,9 +7562,41 @@ function Collect.AddLogEntry(houseId, currency, amount)
         amount = amount,
     })
     Collect.TrimHouseLogItems(houseData, Collect.GetMaxLogItemsPerHouseDay())
+    -- номер последней строки журнала, вошедшей в этот день: при повторном чтении журнала
+    -- она не задвоится, даже если файл дня успел сохраниться, а журнал не удалился
+    if seq then
+        dayData.journalSeq = math.maxEx(tonumber(dayData.journalSeq) or 0, seq)
+    end
+    Storage.MarkCollectDayDirty(dateKey)
 
-    Collect.UpdateLastCollectInfo(houseId, currency, amount)
-    Storage.RequestSaveCollectLogStore(false)
+    collectLogStore.meta = collectLogStore.meta or {}
+    local last = collectLogStore.meta.lastCollect
+    timestamp = tonumber(timestamp) or os.time()
+    if type(last) ~= "table" or (tonumber(last.timestamp) or 0) <= timestamp then
+        collectLogStore.meta.lastCollect = {
+            timestamp = timestamp,
+            houseId = houseId,
+            currency = currency,
+            amount = amount,
+        }
+    end
+    return true
+end
+
+function Collect.AddLogEntry(houseId, currency, amount)
+    local dateKey = os.date('%Y-%m-%d')
+    local timeKey = os.date('%H:%M:%S')
+    local timestamp = os.time()
+    local meta = collectLogStore.meta
+    local seq = (tonumber(meta.journalSeq) or 0) + 1
+    if not Collect.ApplyLogEntry(dateKey, timeKey, houseId, currency, amount, timestamp, seq) then return end
+    meta.journalSeq = seq
+
+    Collect.GameState('crypto').retryAt = 0
+
+    Storage.AppendCollectJournal(seq, timestamp, dateKey, timeKey,
+        tostring(houseId or 0), tostring(currency or "BTC"), Collect.NormalizeCryptoAmount(amount))
+    Storage.RequestSaveCollectLogStore()
 end
 
 Storage.LoadCollectLogStore()
@@ -9185,6 +9520,55 @@ function Parser.ShelfData(text, style)
                 }
             end
         end
+
+        -- Майнинг-ферма (автобус): полок нет, у каждой стойки одна видеокарта.
+        -- Строка: "Стойка №1 | Работает | 2.99361610 BTC | 10 уровень | 98.27%",
+        -- пустое место - "Стойка №9 | Свободна" (без уровня, пропускаем)
+        if not found and not line:find("Полка") then
+            local rackNum = line:match("Стойка №(%d+)")
+            local plain = Farmer.stripColors(line)
+            local level = plain:match("(%d+)%s+уровень")
+            if rackNum and level then
+                local profits = {}
+                for amount, currency in plain:gmatch("([%d%.]+)%s+(%u%u%u)") do
+                    table.insert(profits, { amount = tonumber(amount) or 0, currency = currency })
+                end
+                local percentage = tonumber(plain:match("([%d%.]+)%s*%%")
+                    or plain:match("уровень[%s|]*([%d%.]+)")) or 0
+                local status = plain:match("Стойка №%d+[%s|]*(.-)[%s|]*[%d%.]+%s+%u%u%u")
+                    or plain:match("Стойка №%d+[%s|]*([^%d|\t]+)") or ""
+                status = status:gsub("^[%s|]+", ""):gsub("[%s|]+$", "")
+
+                local p1 = profits[1] and profits[1].amount or 0
+                local p2 = profits[2] and profits[2].amount or nil
+                local currency1 = profits[1] and profits[1].currency or "BTC"
+                local maxProfit = p2 and math.maxEx(p1, p2) or p1
+                local cardType = p2 and "ASIC" or ((currency1 == "ASC") and "ASC" or "BTC")
+
+                table.insert(results, {
+                    shelf_number = tonumber(rackNum),
+                    samp_line = Util.DialogItemIndex(lineIndex, style, 1),
+                    status = status,
+                    color_code = line:match("Стойка №%d+.-{(%x+)}"),
+                    profit = maxProfit,
+                    profit_primary = p1,
+                    currency = currency1,
+                    profit2 = p2,
+                    currency2 = p2 and profits[2].currency or nil,
+                    level = tonumber(level),
+                    percentage = percentage,
+                    card_type = cardType,
+                    rack_only = true,
+                    raw_line = line
+                })
+
+                house_data = {
+                    work_vc = house_data.work_vc + ((status:find("Работает") and 1) or 0),
+                    max_collect = maxProfit > house_data.max_collect and maxProfit or house_data.max_collect,
+                    min_liquid = house_data.min_liquid == 0 and percentage or (percentage < house_data.min_liquid and percentage or house_data.min_liquid),
+                }
+            end
+        end
     end
     housesData[stateCrypto.activeHouseID] = house_data
     return results
@@ -10750,7 +11134,7 @@ local function CollectLogGraphKeys(dayKeys, width)
     return keys
 end
 
-function Draw.CollectLogsList(days, dayKeys)
+function Draw.CollectLogsList(days, dayKeys, expandDays)
     imgui.BeginChild('collect_logs_list', imgui.ImVec2(-1, -1), true)
     imgui.ScrollMouse()
 
@@ -10765,6 +11149,10 @@ function Draw.CollectLogsList(days, dayKeys)
         local dayTotal = dayData.total or {}
         local dayLabel = string.format('%s | BTC: %s | ASC: %s', dayKey, FormatCryptoAmount(dayTotal.BTC), FormatCryptoAmount(dayTotal.ASC))
 
+        if expandDays then
+            -- выбран один день - сразу раскрываем его (в старых сборках mimgui функции может не быть)
+            pcall(function() imgui.SetNextItemOpen(true, imgui.Cond.Once) end)
+        end
         if imgui.TreeNodeStr(u8(dayLabel .. '##collect_day_' .. tostring(dayKey))) then
             local houseKeys = CollectLogSortedKeys(dayData.houses or {})
 
@@ -10886,21 +11274,90 @@ function Draw.CollectLogsGraph(days, dayKeys)
     imgui.EndChild()
 end
 
+local COLLECT_MONTH_NAMES = {
+    'Январь', 'Февраль', 'Март', 'Апрель', 'Май', 'Июнь',
+    'Июль', 'Август', 'Сентябрь', 'Октябрь', 'Ноябрь', 'Декабрь',
+}
+local COLLECT_WEEKDAY_NAMES = { 'Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс' }
+
+--- Календарь выбора дня. Дни без логов неактивны
+--- @return string|nil picked выбранный день ГГГГ-ММ-ДД
+function Draw.CollectLogsCalendar(days)
+    local st = ui_state.collectLogs
+    if not st.calYear or not st.calMonth then
+        local y, m = tostring(st.pickedDay or os.date('%Y-%m-%d')):match('^(%d+)%-(%d+)')
+        st.calYear, st.calMonth = tonumber(y), tonumber(m)
+    end
+
+    local picked = nil
+    local style = imgui.GetStyle()
+    local width = imgui.GetWindowContentRegionWidth()
+    local navW = UI.Scale(40)
+
+    if imgui.Button('<##collect_cal_prev', imgui.ImVec2(navW, 0)) then
+        st.calMonth = st.calMonth - 1
+        if st.calMonth < 1 then st.calMonth, st.calYear = 12, st.calYear - 1 end
+    end
+    imgui.SameLine()
+    local title = string.format('%s %d', COLLECT_MONTH_NAMES[st.calMonth] or '?', st.calYear)
+    imgui.Button(u8(title) .. '##collect_cal_title', imgui.ImVec2(width - (navW + style.ItemSpacing.x) * 2, 0))
+    imgui.SameLine()
+    if imgui.Button('>##collect_cal_next', imgui.ImVec2(-1, 0)) then
+        st.calMonth = st.calMonth + 1
+        if st.calMonth > 12 then st.calMonth, st.calYear = 1, st.calYear + 1 end
+    end
+
+    local cellW = (width - style.ItemSpacing.x * 6) / 7
+    for i, name in ipairs(COLLECT_WEEKDAY_NAMES) do
+        if i > 1 then imgui.SameLine() end
+        imgui.ButtonClickable(false, u8(name) .. '##collect_cal_wd' .. i, imgui.ImVec2(cellW, 0))
+    end
+
+    local first = os.date('*t', os.time({ year = st.calYear, month = st.calMonth, day = 1, hour = 12 }))
+    local daysInMonth = os.date('*t', os.time({ year = st.calYear, month = st.calMonth + 1, day = 0, hour = 12 })).day
+    local offset = (first.wday + 5) % 7 -- 0 = понедельник
+    local today = os.date('%Y-%m-%d')
+
+    local column = 0
+    for _ = 1, offset do
+        if column > 0 then imgui.SameLine() end
+        imgui.Dummy(imgui.ImVec2(cellW, 0))
+        column = column + 1
+    end
+    for d = 1, daysInMonth do
+        if column == 7 then column = 0 end
+        if column > 0 then imgui.SameLine() end
+        local key = string.format('%04d-%02d-%02d', st.calYear, st.calMonth, d)
+        local label = tostring(d) .. (key == today and '*' or '') .. '##collect_cal_' .. key
+        local hasLogs = days[key] ~= nil
+        local isPicked = st.pickedDay == key
+        if isPicked then
+            imgui.PushStyleColor(imgui.Col.Button, style.Colors[imgui.Col.ButtonActive])
+        end
+        if imgui.ButtonClickable(hasLogs, label, imgui.ImVec2(cellW, 0)) and hasLogs then
+            picked = key
+        end
+        if isPicked then
+            imgui.PopStyleColor(1)
+        end
+        column = column + 1
+    end
+    imgui.TextDisabled(u8'Активны только дни, в которые был сбор. * - сегодня.')
+    return picked
+end
+
 function Draw.CollectLogs()
+    local st = ui_state.collectLogs
     local days = collectLogStore.days or {}
     local allDayKeys = CollectLogSortedKeys(days)
     local periodDays = tonumber(settings.main.collectLogsPeriod or 7) or 7
-    local dayKeys = CollectLogFilterKeys(allDayKeys, periodDays)
 
     if imgui.Button(u8'Обновить') then
         Storage.FlushCollectLogStore()
         Storage.LoadCollectLogStore()
         days = collectLogStore.days or {}
         allDayKeys = CollectLogSortedKeys(days)
-        dayKeys = CollectLogFilterKeys(allDayKeys, periodDays)
     end
-    imgui.SameLine()
-    imgui.Text(u8(string.format('Дней с логами: %d/%d', #dayKeys, #allDayKeys)))
 
     local periodOptions = {
         { days = 3, label = '3 дня' },
@@ -10909,16 +11366,55 @@ function Draw.CollectLogs()
         { days = 30, label = '30 дней' },
         { days = 0, label = 'Всё время' },
     }
-    local periodW = (imgui.GetWindowContentRegionWidth() - imgui.GetStyle().ItemSpacing.x * (#periodOptions - 1)) / #periodOptions
+    local count = #periodOptions + 1
+    local periodW = (imgui.GetWindowContentRegionWidth() - imgui.GetStyle().ItemSpacing.x * (count - 1)) / count
     for i, option in ipairs(periodOptions) do
         if i > 1 then imgui.SameLine() end
-        if imgui.ButtonClickable(periodDays ~= option.days, u8(option.label), imgui.ImVec2(i == #periodOptions and -1 or periodW, 0)) then
+        local active = st.pickedDay == nil and periodDays == option.days
+        if imgui.ButtonClickable(not active, u8(option.label), imgui.ImVec2(periodW, 0)) then
             settings.main.collectLogsPeriod = option.days
             Storage.SaveSettings()
             periodDays = option.days
-            dayKeys = CollectLogFilterKeys(allDayKeys, periodDays)
+            st.pickedDay = nil
+            st.calendarOpen = false
         end
     end
+    imgui.SameLine()
+    local dateLabel = st.pickedDay and tostring(st.pickedDay):sub(6) or 'Дата'
+    if imgui.Button(u8(dateLabel) .. '##collect_pick_date', imgui.ImVec2(-1, 0)) then
+        st.calendarOpen = not st.calendarOpen
+        if st.calendarOpen then
+            st.calYear, st.calMonth = nil, nil
+        end
+    end
+    if imgui.IsItemHovered() then
+        imgui.SetTooltip(u8'Показать один день')
+    end
+
+    if st.calendarOpen then
+        local picked = Draw.CollectLogsCalendar(days)
+        if picked then
+            st.pickedDay = picked
+            st.selectedDay = picked
+            st.calendarOpen = false
+        end
+    end
+
+    local dayKeys
+    if st.pickedDay then
+        dayKeys = days[st.pickedDay] and { st.pickedDay } or {}
+    else
+        dayKeys = CollectLogFilterKeys(allDayKeys, periodDays)
+    end
+
+    local keep = Collect.LogKeepDays()
+    if st.pickedDay then
+        imgui.Text(u8(string.format('Выбран день: %s', tostring(st.pickedDay))))
+    else
+        imgui.Text(u8(string.format('Дней с логами: %d/%d', #dayKeys, #allDayKeys)))
+    end
+    imgui.SameLine()
+    imgui.TextDisabled(u8(keep > 0 and string.format('(хранятся последние %d дн.)', keep) or '(хранятся без ограничения)'))
 
     imgui.Separator()
 
@@ -10936,7 +11432,7 @@ function Draw.CollectLogs()
     if settings.main.collectLogsView == 'graph' then
         Draw.CollectLogsGraph(days, dayKeys)
     else
-        Draw.CollectLogsList(days, dayKeys)
+        Draw.CollectLogsList(days, dayKeys, st.pickedDay ~= nil)
     end
 end
 function Draw.ImproveSharp()
@@ -12450,6 +12946,18 @@ function Draw.CryptoSettings()
     imgui.TextDisabled(u8"мин (0 = выкл)")
     imgui.TextDisabled(u8"Куда присылать напоминания - в игру или в Telegram - вкладка \"Уведомления\".")
 
+    imgui.Text(u8"Хранить логи сбора крипты:")
+    imgui.PushItemWidth(UI.Scale(120))
+    local collectKeepPtr = imgui.new.int(Collect.LogKeepDays())
+    if imgui.InputInt("##collectLogKeepDays", collectKeepPtr, 0, 0) then
+        settings.main.collectLogKeepDays = math.maxEx(0, collectKeepPtr[0])
+        Storage.SaveSettings()
+    end
+    imgui.PopItemWidth()
+    imgui.SameLine()
+    imgui.TextDisabled(u8"дн. (0 = без ограничения)")
+    imgui.TextDisabled(u8"Дни старше срока удаляются при запуске скрипта и раз в сутки.")
+
     imgui.Spacing()
     imgui.Separator()
     imgui.Spacing()
@@ -12472,6 +12980,14 @@ function Draw.CryptoSettings()
     end
     imgui.PopItemWidth()
     imgui.TextDisabled(u8"Столбец \"Мкс. крипты\" в списке домов: выше порога - хранилище пора разгружать")
+    imgui.Text(u8"Подсвечивать налог дома красным от суммы:")
+    imgui.PushItemWidth(UI.Scale(120))
+    local houseTaxAlertPtr = imgui.new.int(tonumber(settings.main.houseTaxAlert) or 60000)
+    if imgui.InputInt("##houseTaxAlert", houseTaxAlertPtr, 0, 0) then
+        settings.main.houseTaxAlert = math.maxEx(0, houseTaxAlertPtr[0])
+        Storage.SaveSettings()
+    end
+    imgui.PopItemWidth()
 end
 
 function Draw.Settings()
@@ -13243,6 +13759,8 @@ function Draw.Houses()
             bank_color = COLORS.YELLOW
         end
 
+        local tax_color = (tonumber(house.tax) or 0) >= (tonumber(settings.main.houseTaxAlert) or 60000)
+            and COLORS.RED or COLORS.WHITE
         local house_data = housesData[tostring(house.house_number)]
         local house_data_str = house_data and string.format("Раб. вид-карт: %s  Мкс. крипты: {%s}%d{%s}  Мин. охлада: {%s}%d{%s}",
             house_data.work_vc,
@@ -13258,7 +13776,11 @@ function Draw.Houses()
             house.house_number,
             COLORS.WHITE,
             house_data_str,
-            house.tax,
+            string.format("{%s}%s{%s}",
+                tax_color,
+                house.tax,
+                COLORS.WHITE
+            ),
             COLORS.WHITE,
             cycles_color,
             Util.GetCommaValue(house.cycles),
@@ -13380,7 +13902,7 @@ function Draw.Shelves()
         local shelf_in_rack = math.floor(i / 4) + 1
 
         -- Показываем заголовок стойки только для первой полки в стойке
-        if shelf.shelf_number == 1 and #shelves > 4 then
+        if shelf.shelf_number == 1 and #shelves > 4 and not shelf.rack_only then
             if i > 1 then imgui.Spacing() end
             imgui.Text(u8(string.format("=== Стойка №%d ===", shelf_in_rack)))
         end
